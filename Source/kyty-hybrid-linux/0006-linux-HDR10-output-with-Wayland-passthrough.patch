@@ -1,0 +1,1501 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 29 Nov 2026 15:30:00 +0100
+Subject: [PATCH] linux: HDR10 output with Wayland passthrough
+
+KYTY_GPU_HDR=1 offers HDR10 to the game when the window can present it.
+
+- On Wayland the swapchain uses VK_COLOR_SPACE_PASS_THROUGH_EXT and sets
+  its own PQ BT.2020 image description (wp_color_manager_v1) whose
+  reference white is the output's, so KWin shows the encoded nits 1:1
+  instead of anchoring PQ at 203 nits. Falls back to the WSI's HDR10
+  color space with VK_EXT_hdr_metadata (KYTY_HDR_NO_PASSTHROUGH=1 forces it).
+- The game is told the luminance of the compositor's preferred
+  description for the window (sceSystemServiceGetHdrToneMapLuminance via
+  KytyGpuAstroHdr, which used to report SDR), or KYTY_GPU_HDR_PEAK_NITS /
+  KYTY_GPU_HDR_FULL_FRAME_NITS.
+- F9: PS5-style calibration patterns for the peak and full-screen levels.
+
+Ported from a local KytyPS5 branch (waylandColor.cpp, hdrCalibration.cpp).
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 1d590586..3b15c949 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2542,6 +2542,22 @@ if(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+ endif()
+ 
+ add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" ${kyty_emulator_src})
++# HDR passthrough on Wayland (presentation/window/waylandColor.cpp) talks wp_color_manager_v1 itself,
++# with SDL3's generated client code (SDL3-static defines the interfaces).
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++	find_package(PkgConfig QUIET)
++	if(PkgConfig_FOUND)
++		pkg_check_modules(KYTY_WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
++	endif()
++	set(KYTY_SDL3_WAYLAND_PROTOCOLS "${CMAKE_BINARY_DIR}/3rdparty/SDL3/wayland-generated-protocols")
++	if(KYTY_WAYLAND_CLIENT_FOUND AND SDL_WAYLAND)
++		target_link_libraries(kyty_emulator PkgConfig::KYTY_WAYLAND_CLIENT)
++		set(kyty_wayland_color_src "${KYTY_SOURCE_DIR}/graphics/presentation/window/waylandColor.cpp")
++		set_property(SOURCE "${kyty_wayland_color_src}" APPEND PROPERTY COMPILE_DEFINITIONS KYTY_WAYLAND_COLOR)
++		set_property(SOURCE "${kyty_wayland_color_src}" APPEND PROPERTY INCLUDE_DIRECTORIES
++			"${KYTY_SDL3_WAYLAND_PROTOCOLS}")
++	endif()
++endif()
+ target_include_directories(kyty_emulator PRIVATE "${KYTY_SOURCE_DIR}/fsr4/include")
+ configure_macos_guest_address_space(kyty_emulator)
+ 
+diff --git a/src/graphics/host_gpu/graphicContext.h b/src/graphics/host_gpu/graphicContext.h
+index d22874c8..4be0afda 100644
+--- a/src/graphics/host_gpu/graphicContext.h
++++ b/src/graphics/host_gpu/graphicContext.h
+@@ -68,6 +68,7 @@ struct GraphicContext {
+ 	vk::Device                         device                                = nullptr;
+ 	VmaAllocator                       allocator                             = nullptr;
+ 	bool                               memory_budget_ext_enabled             = false;
++	bool                               hdr_metadata_enabled                  = false;
+ 	bool                               diagnostic_checkpoints_enabled        = false;
+ 	bool                               device_fault_enabled                  = false;
+ 	// KYTY_GPU_BREADCRUMBS (gpuBreadcrumbs.h): VK_AMD_buffer_marker enabled for breadcrumbs, and
+diff --git a/src/graphics/presentation/window.h b/src/graphics/presentation/window.h
+index f70995aa..7cb6254e 100644
+--- a/src/graphics/presentation/window.h
++++ b/src/graphics/presentation/window.h
+@@ -9,6 +9,21 @@ namespace Libs::Graphics {
+ class Presenter;
+ 
+ [[nodiscard]] Presenter& WindowInit(uint32_t width, uint32_t height);
++
++// The luminance the title is told for HDR output, in nits: the display's (on Wayland, the
++// compositor's preferred image description for the window), else KYTY_GPU_HDR_PEAK_NITS /
++// KYTY_GPU_HDR_FULL_FRAME_NITS, else an F9 calibration. Without a report: 1000/1000/0.
++struct DisplayLuminance {
++	float max_full_frame = 1000.0f;
++	float max            = 1000.0f;
++	float min            = 0.0f;
++};
++
++[[nodiscard]] DisplayLuminance WindowGetDisplayLuminance();
++// Changes whenever the display luminance, primaries or overrides change.
++[[nodiscard]] uint64_t WindowGetDisplayVolumeRevision();
++// HDR is enabled (KYTY_GPU_HDR=1) and the window's surface can present HDR10.
++[[nodiscard]] bool WindowHdrOutputSupported();
+ void                     WindowRun();
+ void                     WindowShutdown();
+ 
+diff --git a/src/graphics/presentation/window/hdrCalibration.cpp b/src/graphics/presentation/window/hdrCalibration.cpp
+new file mode 100644
+index 00000000..6c434f46
+--- /dev/null
++++ b/src/graphics/presentation/window/hdrCalibration.cpp
+@@ -0,0 +1,219 @@
++#include "graphics/presentation/window/hdrCalibration.h"
++
++#include "common/logging/log.h"
++#include "common/threads.h"
++#include "graphics/presentation/window.h"
++#include "graphics/presentation/window/windowInternal.h"
++
++#include <SDL3/SDL.h>
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <fmt/format.h>
++
++namespace Libs::Graphics {
++
++namespace {
++
++enum class Step {
++	// A patch of 10% of the screen area finds the peak luminance of small highlights.
++	Peak,
++	// A patch filling the screen finds the luminance the display sustains over the whole frame.
++	FullFrame,
++};
++
++constexpr float SYMBOL_NITS      = 10000.0f;
++constexpr float MIN_NITS         = 10.0f;
++constexpr float MAX_NITS         = 10000.0f;
++constexpr float PEAK_AREA        = 0.10f;
++constexpr float SYMBOL_ARM       = 0.5f;  // of the patch side
++constexpr float SYMBOL_THICKNESS = 0.1f;  // of the patch side
++
++struct State {
++	bool  active    = false;
++	Step  step      = Step::Peak;
++	float peak      = 1000.0f;
++	float full_frame = 1000.0f;
++};
++
++Common::Mutex    g_mutex;
++State            g_state;
++std::atomic_bool g_hdr_output {false};
++
++float CurrentLevel(const State& state) {
++	return state.step == Step::Peak ? state.peak : state.full_frame;
++}
++
++float& MutableLevel(State& state) {
++	return state.step == Step::Peak ? state.peak : state.full_frame;
++}
++
++std::string TitleLocked(const State& state) {
++	if (!g_hdr_output.load(std::memory_order_acquire)) {
++		return "HDR calibration needs HDR output: enable HDR and turn on HDR for this display "
++		       "(Esc closes)";
++	}
++	const bool peak = state.step == Step::Peak;
++	return fmt::format("HDR calibration {}/2, {}: {:.0f} nits. Raise until the cross just "
++	                   "disappears. Up/Down: 10, PgUp/PgDn: 100, Shift: 1. Enter: {}, "
++	                   "Backspace: back, Esc: cancel",
++	                   peak ? 1 : 2, peak ? "peak (small area)" : "full screen",
++	                   CurrentLevel(state), peak ? "next" : "done");
++}
++
++void ShowTitle(SDL_Window* window, const std::string& title) {
++	if (window != nullptr) {
++		SDL_SetWindowTitle(window, title.c_str());
++	}
++}
++
++void Finish(SDL_Window* window, const State& state) {
++	WindowSetHdrCalibration(state.peak, state.full_frame);
++	const auto peak = static_cast<uint32_t>(std::lround(state.peak));
++	const auto full = static_cast<uint32_t>(std::lround(state.full_frame));
++	Log::WriteToConsoleAndLog(fmt::format(
++	    "HDR calibration: peak {} nits, full screen {} nits, applied to the window for this session. "
++	    "The game reads them at start-up: to keep them, start with astrobot-hybrid --hdr-peak {} "
++	    "--hdr-full-frame {} (KYTY_GPU_HDR_PEAK_NITS={} KYTY_GPU_HDR_FULL_FRAME_NITS={}).\n",
++	    peak, full, peak, full, peak, full));
++	ShowTitle(window, fmt::format("HDR calibration done: peak {} nits, full screen {} nits", peak,
++	                              full));
++}
++
++// The plus sign at the center of a patch.
++void AddSymbol(std::vector<HdrCalibrationRect>& rects, int32_t cx, int32_t cy, uint32_t side) {
++	const auto arm   = std::max<uint32_t>(4, static_cast<uint32_t>(static_cast<float>(side) * SYMBOL_ARM));
++	const auto thick = std::max<uint32_t>(2, static_cast<uint32_t>(static_cast<float>(side) * SYMBOL_THICKNESS));
++	rects.push_back({cx - static_cast<int32_t>(arm / 2), cy - static_cast<int32_t>(thick / 2), arm,
++	                 thick, SYMBOL_NITS});
++	rects.push_back({cx - static_cast<int32_t>(thick / 2), cy - static_cast<int32_t>(arm / 2), thick,
++	                 arm, SYMBOL_NITS});
++}
++
++} // namespace
++
++float PqEncode(float nits) {
++	constexpr double m1 = 2610.0 / 16384.0;
++	constexpr double m2 = 2523.0 / 4096.0 * 128.0;
++	constexpr double c1 = 3424.0 / 4096.0;
++	constexpr double c2 = 2413.0 / 4096.0 * 32.0;
++	constexpr double c3 = 2392.0 / 4096.0 * 32.0;
++	const double     y  = std::pow(std::clamp(static_cast<double>(nits) / 10000.0, 0.0, 1.0), m1);
++	return static_cast<float>(std::pow((c1 + c2 * y) / (1.0 + c3 * y), m2));
++}
++
++std::optional<std::vector<HdrCalibrationRect>> HdrCalibrationPattern(uint32_t width,
++                                                                     uint32_t height) {
++	State state;
++	{
++		Common::LockGuard lock(g_mutex);
++		if (!g_state.active) {
++			return std::nullopt;
++		}
++		state = g_state;
++	}
++	std::vector<HdrCalibrationRect> rects;
++	const auto                      cx = static_cast<int32_t>(width / 2);
++	const auto                      cy = static_cast<int32_t>(height / 2);
++	if (state.step == Step::Peak) {
++		const auto side = std::min(
++		    {width, height,
++		     static_cast<uint32_t>(std::sqrt(PEAK_AREA * static_cast<float>(width) *
++		                                     static_cast<float>(height)))});
++		rects.push_back({cx - static_cast<int32_t>(side / 2), cy - static_cast<int32_t>(side / 2),
++		                 side, side, state.peak});
++		AddSymbol(rects, cx, cy, side);
++	} else {
++		rects.push_back({0, 0, width, height, state.full_frame});
++		AddSymbol(rects, cx, cy, static_cast<uint32_t>(std::sqrt(PEAK_AREA * static_cast<float>(width) *
++		                                                         static_cast<float>(height))));
++	}
++	return rects;
++}
++
++bool HdrCalibrationProcessEvent(SDL_Window* window, const SDL_Event& event) {
++	if (event.type != SDL_EVENT_KEY_DOWN && event.type != SDL_EVENT_KEY_UP) {
++		return false;
++	}
++	const bool        down = event.type == SDL_EVENT_KEY_DOWN;
++	Common::LockGuard lock(g_mutex);
++	auto&             state = g_state;
++
++	if (event.key.key == SDLK_F9) {
++		if (down && event.key.repeat == 0) {
++			if (state.active) {
++				state.active = false;
++				Log::WriteToConsoleAndLog("HDR calibration cancelled\n");
++			} else {
++				const auto current = WindowGetDisplayLuminance();
++				state              = {};
++				state.active       = true;
++				state.peak         = std::clamp(current.max, MIN_NITS, MAX_NITS);
++				state.full_frame   = std::clamp(current.max_full_frame, MIN_NITS, state.peak);
++				ShowTitle(window, TitleLocked(state));
++			}
++		}
++		return true;
++	}
++	if (!state.active) {
++		return false;
++	}
++
++	float step = 0.0f;
++	switch (event.key.key) {
++		case SDLK_UP: step = 10.0f; break;
++		case SDLK_DOWN: step = -10.0f; break;
++		case SDLK_PAGEUP: step = 100.0f; break;
++		case SDLK_PAGEDOWN: step = -100.0f; break;
++		case SDLK_RETURN:
++		case SDLK_KP_ENTER:
++			if (down && event.key.repeat == 0) {
++				if (state.step == Step::Peak) {
++					state.step       = Step::FullFrame;
++					state.full_frame = std::min(state.full_frame, state.peak);
++					ShowTitle(window, TitleLocked(state));
++				} else {
++					state.active = false;
++					Finish(window, state);
++				}
++			}
++			return true;
++		case SDLK_BACKSPACE:
++			if (down && state.step == Step::FullFrame) {
++				state.step = Step::Peak;
++				ShowTitle(window, TitleLocked(state));
++			}
++			return true;
++		case SDLK_ESCAPE:
++			if (down) {
++				state.active = false;
++				Log::WriteToConsoleAndLog("HDR calibration cancelled\n");
++			}
++			return true;
++		default: return false;
++	}
++	if (down) {
++		if ((event.key.mod & SDL_KMOD_SHIFT) != 0) {
++			step = step > 0.0f ? 1.0f : -1.0f;
++		}
++		const float upper = state.step == Step::Peak ? MAX_NITS : state.peak;
++		auto&       level = MutableLevel(state);
++		level             = std::clamp(std::round(level + step), MIN_NITS, upper);
++		ShowTitle(window, TitleLocked(state));
++	}
++	return true;
++}
++
++void HdrCalibrationSetHdrOutput(bool active) {
++	g_hdr_output.store(active, std::memory_order_release);
++}
++
++std::optional<std::string> HdrCalibrationTitle() {
++	Common::LockGuard lock(g_mutex);
++	if (!g_state.active) {
++		return std::nullopt;
++	}
++	return TitleLocked(g_state);
++}
++
++} // namespace Libs::Graphics
+diff --git a/src/graphics/presentation/window/hdrCalibration.h b/src/graphics/presentation/window/hdrCalibration.h
+new file mode 100644
+index 00000000..0c623922
+--- /dev/null
++++ b/src/graphics/presentation/window/hdrCalibration.h
+@@ -0,0 +1,42 @@
++#ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_HDRCALIBRATION_H_
++#define EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_HDRCALIBRATION_H_
++
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <vector>
++
++union SDL_Event;
++struct SDL_Window;
++
++namespace Libs::Graphics {
++
++// HDR calibration in the style of the PS5's Adjust HDR screens: a patch at the candidate
++// luminance holds a symbol at 10000 nits, which disappears once the display clips the patch.
++// F9 starts and cancels it; the result overrides the luminance the title is told.
++
++struct HdrCalibrationRect {
++	int32_t  x;
++	int32_t  y;
++	uint32_t width;
++	uint32_t height;
++	float    nits;
++};
++
++// The rectangles to draw over black instead of the game frame, back to front; empty when not
++// calibrating.
++[[nodiscard]] std::optional<std::vector<HdrCalibrationRect>> HdrCalibrationPattern(uint32_t width,
++                                                                                   uint32_t height);
++// Handles F9 and, while calibrating, the adjustment keys; true when the event was used.
++bool HdrCalibrationProcessEvent(SDL_Window* window, const SDL_Event& event);
++// Whether the swapchain presents HDR10; the patterns need it.
++void HdrCalibrationSetHdrOutput(bool active);
++// The window title while calibrating.
++[[nodiscard]] std::optional<std::string> HdrCalibrationTitle();
++
++// PQ (SMPTE ST 2084) code value of a luminance.
++[[nodiscard]] float PqEncode(float nits);
++
++} // namespace Libs::Graphics
++
++#endif /* EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_HDRCALIBRATION_H_ */
+diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
+index 7350bfe3..a16cf31e 100644
+--- a/src/graphics/presentation/window/swapchain.cpp
++++ b/src/graphics/presentation/window/swapchain.cpp
+@@ -21,6 +21,9 @@
+ #include "graphics/presentation/presenter.h"
+ #include "graphics/presentation/systemOverlay.h"
+ #include "graphics/presentation/videoOut.h"
++#include "graphics/presentation/window.h"
++#include "graphics/presentation/window/hdrCalibration.h"
++#include "graphics/presentation/window/waylandColor.h"
+ #include "graphics/presentation/window/windowInternal.h"
+ 
+ #include <algorithm>
+@@ -306,6 +309,13 @@ private:
+ 	vk::SurfaceFormatKHR SelectFormat();
+ 	/// Destroys the swapchain Vulkan objects and resets all members.
+ 	void Destroy();
++	void UpdateHdrMetadata();
++	[[nodiscard]] bool SetPassthroughDescription();
++	// Draws `rects` over black into the acquired image, which is in `layout`, and leaves it in
++	// `present_layout` for `present_access`.
++	void RecordCalibrationPattern(vk::CommandBuffer command, const std::vector<HdrCalibrationRect>& rects,
++	                              vk::ImageLayout layout, vk::ImageLayout present_layout,
++	                              vk::AccessFlags present_access);
+ 	void DrawOverlay(vk::CommandBuffer command, const Presenter::Layer& layer);
+ 
+ 	WindowContext&   m_window;
+@@ -314,6 +324,16 @@ private:
+ 	std::atomic_bool m_hdr_supported {false};
+ 	bool             m_hdr_requested = false;
+ 	bool             m_hdr_active    = false;
++	// Display volume revision whose HDR metadata the swapchain carries; 0 when none was set.
++	uint64_t         m_hdr_metadata_revision = 0;
++	// HDR10 through VK_COLOR_SPACE_PASS_THROUGH_EXT, with the image description set on the
++	// window surface here instead of by the Vulkan WSI, which cannot express a reference white
++	// (KWin then scales PQ content by its own reference white; KYTY_HDR_NO_PASSTHROUGH=1 forces
++	// the WSI's HDR10 color space with VK_EXT_hdr_metadata instead).
++	std::unique_ptr<WaylandColorSurface> m_color_surface;
++	bool                                 m_color_surface_checked = false;
++	bool                                 m_passthrough           = false;
++	bool                                 m_passthrough_failed    = false;
+ 	vk::Extent2D     m_extent {};
+ 	// Drawable pixel size observed when this swapchain was created.
+ 	vk::Extent2D                   m_window_extent {};
+@@ -392,19 +412,31 @@ struct Presenter::Impl {
+ };
+ 
+ vk::SurfaceFormatKHR Swapchain::SelectFormat() {
+-	const auto& formats    = m_window.surface_capabilities.formats;
+-	auto&       graphics   = m_window.graphic_ctx;
+-	const auto  hdr_format = std::ranges::find_if(formats, [&](const auto& candidate) {
+-		return candidate.colorSpace == vk::ColorSpaceKHR::eHdr10St2084EXT &&
+-		       IsHdrSwapchainFormat(candidate.format) &&
+-		       static_cast<bool>(
+-		           graphics.GetFormatProperties(candidate.format).optimalTilingFeatures &
+-		           vk::FormatFeatureFlagBits::eBlitDst);
+-	});
+-	m_hdr_supported        = Config::HdrEnabled() && hdr_format != formats.end();
+-	m_hdr_active           = m_hdr_requested && IsHdrSupported();
++	const auto& formats  = m_window.surface_capabilities.formats;
++	auto&       graphics = m_window.graphic_ctx;
++	const auto  find_hdr = [&](vk::ColorSpaceKHR color_space) {
++		return std::ranges::find_if(formats, [&](const auto& candidate) {
++			return candidate.colorSpace == color_space && IsHdrSwapchainFormat(candidate.format) &&
++			       static_cast<bool>(
++			           graphics.GetFormatProperties(candidate.format).optimalTilingFeatures &
++			           vk::FormatFeatureFlagBits::eBlitDst);
++		});
++	};
++	const auto hdr_format         = find_hdr(vk::ColorSpaceKHR::eHdr10St2084EXT);
++	const auto passthrough_format = find_hdr(vk::ColorSpaceKHR::ePassThroughEXT);
++	if (Config::HdrEnabled() && !m_color_surface_checked) {
++		m_color_surface_checked = true;
++		if (std::getenv("KYTY_HDR_NO_PASSTHROUGH") == nullptr) {
++			m_color_surface = WaylandColorSurface::Create(m_window.window);
++		}
++	}
++	const bool passthrough = !m_passthrough_failed && passthrough_format != formats.end() &&
++	                         m_color_surface != nullptr && m_color_surface->SupportsPq();
++	m_hdr_supported = Config::HdrEnabled() && (passthrough || hdr_format != formats.end());
++	m_hdr_active    = m_hdr_requested && IsHdrSupported();
++	m_passthrough   = m_hdr_active && passthrough;
+ 	if (m_hdr_active) {
+-		return *hdr_format;
++		return m_passthrough ? *passthrough_format : *hdr_format;
+ 	}
+ 	if (Config::HdrEnabled() && !IsHdrSupported()) {
+ 		LOGF("HDR10 surface unavailable; using SDR output\n");
+@@ -438,7 +470,19 @@ void Swapchain::Create() {
+ 	const auto& surface = m_window.surface_capabilities;
+ 	EXIT_NOT_IMPLEMENTED(surface.formats.empty());
+ 
+-	const auto format = SelectFormat();
++	auto format = SelectFormat();
++	// The description has to be on the surface before the first PASS_THROUGH present commits.
++	if (m_passthrough && !SetPassthroughDescription()) {
++		std::printf("HDR10 passthrough description rejected; using the Vulkan HDR10 color space\n");
++		m_passthrough_failed = true;
++		format               = SelectFormat();
++	}
++	// The WSI creates the surface's color management object for other color spaces itself, and a
++	// wl_surface may have only one.
++	if (!m_passthrough && m_color_surface != nullptr) {
++		m_color_surface->Detach();
++	}
++	HdrCalibrationSetHdrOutput(m_hdr_active);
+ 	m_format                      = format.format;
+ 	const auto swapchain_features = graphics.GetFormatProperties(m_format).optimalTilingFeatures;
+ 	if (!static_cast<bool>(swapchain_features & vk::FormatFeatureFlagBits::eBlitDst)) {
+@@ -549,6 +593,17 @@ void Swapchain::Create() {
+ 	EXIT_IF(m_handle == nullptr);
+ 	LowLatency::OnSwapchainCreated(static_cast<VkSwapchainKHR>(m_handle));
+ 	LOGF("Vulkan presentation: %s\n", m_hdr_active ? "HDR10 (PQ)" : "SDR");
++	if (Config::HdrEnabled()) {
++		std::printf("Vulkan presentation: %s (HDR10 %s)\n",
++		            m_hdr_active ? (m_passthrough ? "HDR10 (PQ, passthrough)" : "HDR10 (PQ, Vulkan color space)")
++		                         : "SDR",
++		            IsHdrSupported() ? "available to the title" : "unavailable");
++		std::fflush(stdout);
++	}
++	if (!m_passthrough) {
++		m_hdr_metadata_revision = 0;
++		UpdateHdrMetadata();
++	}
+ 
+ 	m_images = EnumerateVulkan<vk::Image>(
+ 	    "vkGetSwapchainImagesKHR", [&](uint32_t* count, vk::Image* images) {
+@@ -1133,6 +1188,18 @@ void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame*
+ 	vk_command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, write_stage,
+ 	                           vk::DependencyFlags {}, 0, nullptr, 0, nullptr, 1, &to_transfer);
+ 
++	// F9 calibration patterns replace the game frame and the overlays.
++	if (m_hdr_active) {
++		if (const auto pattern = HdrCalibrationPattern(m_extent.width, m_extent.height)) {
++			const bool fsr_owned = Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle));
++			RecordCalibrationPattern(
++			    vk_command, *pattern, to_transfer.newLayout,
++			    fsr_owned ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::ePresentSrcKHR,
++			    fsr_owned ? vk::AccessFlagBits::eShaderRead : vk::AccessFlagBits::eMemoryRead);
++			return;
++		}
++	}
++
+ 	if (filtered) {
+ 		m_filter.Record(m_window.graphic_ctx.device, vk_command, source->view, 0, source_extent,
+ 		                m_image_views[m_image_index], m_format, m_extent);
+@@ -1227,10 +1294,131 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
+ 	return tick;
+ }
+ 
++// Describes the HDR10 stream with the volume the title was told to target, so the compositor
++// does not tone map it down from the 10000 nits PQ can encode.
++void Swapchain::UpdateHdrMetadata() {
++	auto& graphics = m_window.graphic_ctx;
++	if (!m_hdr_active || m_handle == nullptr) {
++		return;
++	}
++	const auto revision = WindowGetDisplayVolumeRevision();
++	if (revision == 0 || revision == m_hdr_metadata_revision) {
++		return;
++	}
++	if (m_passthrough) {
++		if (!SetPassthroughDescription()) {
++			std::printf("HDR10 passthrough description update rejected\n");
++		}
++		return;
++	}
++	if (!graphics.hdr_metadata_enabled || Fsr::OwnsSwapchain(static_cast<VkSwapchainKHR>(m_handle))) {
++		return;
++	}
++	m_hdr_metadata_revision = revision;
++
++	const auto luminance = WindowGetDisplayLuminance();
++	// BT.2020 primaries with a D65 white point, unless the host reports the display's own.
++	const auto p = WindowGetDisplayPrimaries().value_or(
++	    std::array<float, 8> {0.708f, 0.292f, 0.170f, 0.797f, 0.131f, 0.046f, 0.3127f, 0.3290f});
++	vk::HdrMetadataEXT metadata {};
++	metadata.displayPrimaryRed         = vk::XYColorEXT {p[0], p[1]};
++	metadata.displayPrimaryGreen       = vk::XYColorEXT {p[2], p[3]};
++	metadata.displayPrimaryBlue        = vk::XYColorEXT {p[4], p[5]};
++	metadata.whitePoint                = vk::XYColorEXT {p[6], p[7]};
++	metadata.maxLuminance              = luminance.max;
++	metadata.minLuminance              = luminance.min;
++	metadata.maxContentLightLevel      = luminance.max;
++	metadata.maxFrameAverageLightLevel = luminance.max_full_frame;
++	graphics.device.setHdrMetadataEXT(1, &m_handle, &metadata);
++	std::printf("HDR metadata: max = %g, max frame average = %g, min = %g nits\n", luminance.max,
++	            luminance.max_full_frame, luminance.min);
++	std::fflush(stdout);
++}
++
++// PQ content anchored to the output's own reference white is presented at its encoded nits, as
++// a console's HDR10 signal is on a display that does not tone map it.
++bool Swapchain::SetPassthroughDescription() {
++	m_hdr_metadata_revision = WindowGetDisplayVolumeRevision();
++	const auto           luminance = WindowGetDisplayLuminance();
++	WaylandPqDescription description;
++	description.min_luminance            = luminance.min;
++	description.max_luminance            = luminance.max;
++	description.max_full_frame_luminance = luminance.max_full_frame;
++	description.reference_luminance      = WindowGetDisplayReferenceLuminance().value_or(203.0f);
++	description.mastering_primaries      = WindowGetDisplayPrimaries();
++	return m_color_surface->SetPq(description);
++}
++
++void Swapchain::RecordCalibrationPattern(vk::CommandBuffer                      command,
++                                         const std::vector<HdrCalibrationRect>& rects,
++                                         vk::ImageLayout layout, vk::ImageLayout present_layout,
++                                         vk::AccessFlags present_access) {
++	vk::ImageMemoryBarrier barrier {};
++	barrier.sType               = vk::StructureType::eImageMemoryBarrier;
++	barrier.srcAccessMask       = vk::AccessFlags {};
++	barrier.dstAccessMask       = vk::AccessFlagBits::eColorAttachmentWrite;
++	barrier.oldLayout           = layout;
++	barrier.newLayout           = vk::ImageLayout::eColorAttachmentOptimal;
++	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	barrier.image               = m_images[m_image_index];
++	barrier.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
++	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer |
++	                            vk::PipelineStageFlagBits::eColorAttachmentOutput,
++	                        vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::DependencyFlags {},
++	                        0, nullptr, 0, nullptr, 1, &barrier);
++
++	vk::RenderingAttachmentInfo attachment {};
++	attachment.imageView   = m_image_views[m_image_index];
++	attachment.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
++	attachment.loadOp      = vk::AttachmentLoadOp::eClear;
++	attachment.storeOp     = vk::AttachmentStoreOp::eStore;
++	attachment.clearValue.color = vk::ClearColorValue(std::array<float, 4> {{0.0f, 0.0f, 0.0f, 1.0f}});
++	vk::RenderingInfo rendering {};
++	rendering.renderArea           = vk::Rect2D {{0, 0}, m_extent};
++	rendering.layerCount           = 1;
++	rendering.colorAttachmentCount = 1;
++	rendering.pColorAttachments    = &attachment;
++	command.beginRendering(&rendering);
++	for (const auto& rect: rects) {
++		const int32_t x0 = std::clamp(rect.x, 0, static_cast<int32_t>(m_extent.width));
++		const int32_t y0 = std::clamp(rect.y, 0, static_cast<int32_t>(m_extent.height));
++		const int32_t x1 = std::clamp(rect.x + static_cast<int32_t>(rect.width), x0,
++		                              static_cast<int32_t>(m_extent.width));
++		const int32_t y1 = std::clamp(rect.y + static_cast<int32_t>(rect.height), y0,
++		                              static_cast<int32_t>(m_extent.height));
++		if (x1 == x0 || y1 == y0) {
++			continue;
++		}
++		// Swapchain values are PQ code values in either HDR10 color space.
++		const float         pq = PqEncode(rect.nits);
++		vk::ClearAttachment clear {};
++		clear.aspectMask       = vk::ImageAspectFlagBits::eColor;
++		clear.colorAttachment  = 0;
++		clear.clearValue.color = vk::ClearColorValue(std::array<float, 4> {{pq, pq, pq, 1.0f}});
++		vk::ClearRect clear_rect {};
++		clear_rect.rect = vk::Rect2D {{x0, y0},
++		                              {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}};
++		clear_rect.baseArrayLayer = 0;
++		clear_rect.layerCount     = 1;
++		command.clearAttachments(1, &clear, 1, &clear_rect);
++	}
++	command.endRendering();
++
++	barrier.srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite;
++	barrier.dstAccessMask = present_access;
++	barrier.oldLayout     = vk::ImageLayout::eColorAttachmentOptimal;
++	barrier.newLayout     = present_layout;
++	command.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
++	                        vk::PipelineStageFlagBits::eAllCommands, vk::DependencyFlags {}, 0,
++	                        nullptr, 0, nullptr, 1, &barrier);
++}
++
+ Swapchain::Status Swapchain::Present() {
+ 	if (m_minimized || m_handle == nullptr) {
+ 		return Status::Minimized;
+ 	}
++	UpdateHdrMetadata();
+ 	EXIT_IF(m_image_index >= m_render_complete.size());
+ 	const auto         ready = m_render_complete[m_image_index];
+ 	vk::PresentInfoKHR present {};
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index 33a4388c..1721fec9 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -2316,6 +2316,11 @@ void WindowContext::CreateVulkan() {
+ 			device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+ 			graphic_ctx.memory_budget_ext_enabled = true;
+ 		}
++		// HDR10 through the WSI's color space (no Wayland passthrough): the stream's metadata.
++		if (Config::HdrEnabled() && HasExtension(available_extensions, VK_EXT_HDR_METADATA_EXTENSION_NAME)) {
++			device_extensions.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
++			graphic_ctx.hdr_metadata_enabled = true;
++		}
+ 		// S_MEMREALTIME reads a shader clock (KYTY_REALTIME_CLOCK, default on; VulkanCreateDevice).
+ 		if (ShaderRecompiler::GetCodegenOptions().realtime_clock &&
+ 		    HasExtension(available_extensions, VK_KHR_SHADER_CLOCK_EXTENSION_NAME)) {
+diff --git a/src/graphics/presentation/window/waylandColor.cpp b/src/graphics/presentation/window/waylandColor.cpp
+new file mode 100644
+index 00000000..3a87d5c7
+--- /dev/null
++++ b/src/graphics/presentation/window/waylandColor.cpp
+@@ -0,0 +1,470 @@
++#include "graphics/presentation/window/waylandColor.h"
++
++#include "common/common.h"
++
++#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX && defined(KYTY_WAYLAND_COLOR)
++
++#include "common/logging/log.h"
++
++#include <cstdio>
++
++#include <SDL3/SDL.h>
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <unistd.h>
++#include <wayland-client.h>
++
++// Generated by SDL3's build from its bundled color-management-v1.xml; SDL3-static defines the
++// interfaces.
++#include "color-management-v1-client-protocol.h"
++
++namespace Libs::Graphics {
++
++namespace {
++
++struct WaylandWindow {
++	wl_display* display = nullptr;
++	wl_surface* surface = nullptr;
++};
++
++std::optional<WaylandWindow> GetWaylandWindow(SDL_Window* window) {
++	const char* driver = SDL_GetCurrentVideoDriver();
++	if (window == nullptr || driver == nullptr || std::strcmp(driver, "wayland") != 0) {
++		return std::nullopt;
++	}
++	const auto    props = SDL_GetWindowProperties(window);
++	WaylandWindow result;
++	result.display = static_cast<wl_display*>(
++	    SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr));
++	result.surface = static_cast<wl_surface*>(
++	    SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr));
++	if (result.display == nullptr || result.surface == nullptr) {
++		return std::nullopt;
++	}
++	return result;
++}
++
++// The supported_* events of wp_color_manager_v1, sent after binding until done.
++struct ManagerState {
++	uint32_t name    = 0;
++	uint32_t version = 0;
++
++	uint32_t features  = 0;
++	uint32_t tfs       = 0;
++	uint32_t primaries = 0;
++	bool     done      = false;
++};
++
++void RegistryGlobal(void* data, wl_registry* /*registry*/, uint32_t name, const char* interface,
++                    uint32_t version) {
++	auto* state = static_cast<ManagerState*>(data);
++	if (std::strcmp(interface, wp_color_manager_v1_interface.name) == 0) {
++		state->name    = name;
++		state->version = version;
++	}
++}
++
++void RegistryGlobalRemove(void* /*data*/, wl_registry* /*registry*/, uint32_t /*name*/) {}
++
++constexpr wl_registry_listener REGISTRY_LISTENER = {RegistryGlobal, RegistryGlobalRemove};
++
++void SetBit(uint32_t& bits, uint32_t value) {
++	if (value < 32) {
++		bits |= 1u << value;
++	}
++}
++
++void ManagerIntent(void* /*data*/, wp_color_manager_v1* /*manager*/, uint32_t /*intent*/) {}
++
++void ManagerFeature(void* data, wp_color_manager_v1* /*manager*/, uint32_t feature) {
++	SetBit(static_cast<ManagerState*>(data)->features, feature);
++}
++
++void ManagerTf(void* data, wp_color_manager_v1* /*manager*/, uint32_t tf) {
++	SetBit(static_cast<ManagerState*>(data)->tfs, tf);
++}
++
++void ManagerPrimaries(void* data, wp_color_manager_v1* /*manager*/, uint32_t primaries) {
++	SetBit(static_cast<ManagerState*>(data)->primaries, primaries);
++}
++
++void ManagerDone(void* data, wp_color_manager_v1* /*manager*/) {
++	static_cast<ManagerState*>(data)->done = true;
++}
++
++constexpr wp_color_manager_v1_listener MANAGER_LISTENER = {ManagerIntent, ManagerFeature, ManagerTf,
++                                                           ManagerPrimaries, ManagerDone};
++
++// Binds wp_color_manager_v1 on the queue; null when the compositor has none.
++wp_color_manager_v1* BindManager(wl_display* display, wl_event_queue* queue, ManagerState& state) {
++	auto* wrapper = static_cast<wl_display*>(wl_proxy_create_wrapper(display));
++	if (wrapper == nullptr) {
++		return nullptr;
++	}
++	wl_proxy_set_queue(reinterpret_cast<wl_proxy*>(wrapper), queue);
++	auto* registry = wl_display_get_registry(wrapper);
++	wl_proxy_wrapper_destroy(wrapper);
++	wl_registry_add_listener(registry, &REGISTRY_LISTENER, &state);
++
++	wp_color_manager_v1* manager = nullptr;
++	if (wl_display_roundtrip_queue(display, queue) >= 0 && state.name != 0) {
++		manager = static_cast<wp_color_manager_v1*>(wl_registry_bind(
++		    registry, state.name, &wp_color_manager_v1_interface,
++		    std::min<uint32_t>(state.version,
++		                       static_cast<uint32_t>(wp_color_manager_v1_interface.version))));
++		wp_color_manager_v1_add_listener(manager, &MANAGER_LISTENER, &state);
++		while (!state.done && wl_display_roundtrip_queue(display, queue) >= 0) {
++		}
++	}
++	wl_registry_destroy(registry);
++	return manager;
++}
++
++struct DescriptionState {
++	bool ready  = false;
++	bool failed = false;
++};
++
++void DescriptionFailed(void* data, wp_image_description_v1* /*description*/, uint32_t cause,
++                       const char* msg) {
++	static_cast<DescriptionState*>(data)->failed = true;
++	std::printf("Wayland image description failed (%u): %s\n", cause, msg);
++}
++
++void DescriptionReady(void* data, wp_image_description_v1* /*description*/, uint32_t /*identity*/) {
++	static_cast<DescriptionState*>(data)->ready = true;
++}
++
++void DescriptionReady2(void* data, wp_image_description_v1* /*description*/,
++                       uint32_t /*identity_hi*/, uint32_t /*identity_lo*/) {
++	static_cast<DescriptionState*>(data)->ready = true;
++}
++
++constexpr wp_image_description_v1_listener DESCRIPTION_LISTENER = {
++    DescriptionFailed, DescriptionReady, DescriptionReady2};
++
++// Waits on the queue until the compositor answers the description.
++bool WaitForDescription(wl_display* display, wl_event_queue* queue,
++                        wp_image_description_v1* description) {
++	DescriptionState state;
++	wp_image_description_v1_add_listener(description, &DESCRIPTION_LISTENER, &state);
++	while (!state.ready && !state.failed) {
++		if (wl_display_roundtrip_queue(display, queue) < 0) {
++			return false;
++		}
++	}
++	return state.ready;
++}
++
++void FeedbackChanged(void* /*data*/, wp_color_management_surface_feedback_v1* /*feedback*/,
++                     uint32_t /*identity*/) {}
++void FeedbackChanged2(void* /*data*/, wp_color_management_surface_feedback_v1* /*feedback*/,
++                      uint32_t /*identity_hi*/, uint32_t /*identity_lo*/) {}
++
++constexpr wp_color_management_surface_feedback_v1_listener FEEDBACK_LISTENER = {
++    FeedbackChanged, FeedbackChanged2};
++
++struct InfoState {
++	bool done = false;
++
++	uint32_t min_lum       = 0; // 0.0001 cd/m²
++	uint32_t max_lum       = 0;
++	uint32_t reference_lum = 0;
++	uint32_t target_min    = 0; // 0.0001 cd/m²
++	uint32_t target_max    = 0;
++	uint32_t max_cll       = 0;
++	uint32_t max_fall      = 0;
++
++	std::array<int32_t, 8> target_primaries {};
++	bool                   has_target_primaries = false;
++};
++
++void InfoDone(void* data, wp_image_description_info_v1* /*info*/) {
++	static_cast<InfoState*>(data)->done = true;
++}
++
++void InfoIccFile(void* /*data*/, wp_image_description_info_v1* /*info*/, int32_t icc,
++                 uint32_t /*icc_size*/) {
++	close(icc);
++}
++
++void InfoPrimaries(void* /*data*/, wp_image_description_info_v1* /*info*/, int32_t /*r_x*/,
++                   int32_t /*r_y*/, int32_t /*g_x*/, int32_t /*g_y*/, int32_t /*b_x*/,
++                   int32_t /*b_y*/, int32_t /*w_x*/, int32_t /*w_y*/) {}
++
++void InfoNamed(void* /*data*/, wp_image_description_info_v1* /*info*/, uint32_t /*value*/) {}
++
++void InfoLuminances(void* data, wp_image_description_info_v1* /*info*/, uint32_t min_lum,
++                    uint32_t max_lum, uint32_t reference_lum) {
++	auto* state          = static_cast<InfoState*>(data);
++	state->min_lum       = min_lum;
++	state->max_lum       = max_lum;
++	state->reference_lum = reference_lum;
++}
++
++void InfoTargetPrimaries(void* data, wp_image_description_info_v1* /*info*/, int32_t r_x,
++                         int32_t r_y, int32_t g_x, int32_t g_y, int32_t b_x, int32_t b_y,
++                         int32_t w_x, int32_t w_y) {
++	auto* state                 = static_cast<InfoState*>(data);
++	state->target_primaries     = {r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y};
++	state->has_target_primaries = true;
++}
++
++void InfoTargetLuminance(void* data, wp_image_description_info_v1* /*info*/, uint32_t min_lum,
++                         uint32_t max_lum) {
++	auto* state       = static_cast<InfoState*>(data);
++	state->target_min = min_lum;
++	state->target_max = max_lum;
++}
++
++void InfoTargetMaxCll(void* data, wp_image_description_info_v1* /*info*/, uint32_t max_cll) {
++	static_cast<InfoState*>(data)->max_cll = max_cll;
++}
++
++void InfoTargetMaxFall(void* data, wp_image_description_info_v1* /*info*/, uint32_t max_fall) {
++	static_cast<InfoState*>(data)->max_fall = max_fall;
++}
++
++constexpr wp_image_description_info_v1_listener INFO_LISTENER = {
++    InfoDone,         InfoIccFile,         InfoPrimaries,       InfoNamed,           InfoNamed,
++    InfoNamed,        InfoLuminances,      InfoTargetPrimaries, InfoTargetLuminance,
++    InfoTargetMaxCll, InfoTargetMaxFall};
++
++// Reads the surface's preferred image description through the queue.
++bool QueryPreferred(wl_display* display, wl_event_queue* queue, wl_surface* surface,
++                    InfoState& info_state) {
++	ManagerState manager_state;
++	auto*        manager = BindManager(display, queue, manager_state);
++	if (manager == nullptr) {
++		return false;
++	}
++	auto* feedback = wp_color_manager_v1_get_surface_feedback(manager, surface);
++	wp_color_management_surface_feedback_v1_add_listener(feedback, &FEEDBACK_LISTENER, nullptr);
++	auto* description = wp_color_management_surface_feedback_v1_get_preferred(feedback);
++	bool  ok          = WaitForDescription(display, queue, description);
++
++	wp_image_description_info_v1* info = nullptr;
++	if (ok) {
++		info = wp_image_description_v1_get_information(description);
++		wp_image_description_info_v1_add_listener(info, &INFO_LISTENER, &info_state);
++		while (ok && !info_state.done) {
++			ok = wl_display_roundtrip_queue(display, queue) >= 0;
++		}
++	}
++
++	// The compositor destroys the info object with its done event.
++	if (info != nullptr) {
++		wp_image_description_info_v1_destroy(info);
++	}
++	wp_image_description_v1_destroy(description);
++	wp_color_management_surface_feedback_v1_destroy(feedback);
++	wp_color_manager_v1_destroy(manager);
++	// Flush the destructor requests before the queue goes away.
++	wl_display_roundtrip_queue(display, queue);
++	return ok && info_state.done;
++}
++
++uint32_t ToNits(float value) {
++	return static_cast<uint32_t>(std::lround(std::clamp(value, 1.0f, 10000.0f)));
++}
++
++// Black levels stay below half a nit so they cannot reach the 1-nit floor of the other values.
++uint32_t ToTenThousandthNits(float value) {
++	return static_cast<uint32_t>(std::lround(std::clamp(value, 0.0f, 0.5f) * 10000.0f));
++}
++
++int32_t ToMillionth(float value) {
++	return static_cast<int32_t>(std::lround(std::clamp(value, 0.0f, 1.0f) * 1000000.0f));
++}
++
++bool ValidPrimaries(const std::array<float, 8>& p) {
++	return std::ranges::all_of(p, [](float v) { return v > 0.0f && v < 1.0f; });
++}
++
++} // namespace
++
++std::optional<WaylandColorVolume> WaylandQueryColorVolume(SDL_Window* window) {
++	const auto wayland = GetWaylandWindow(window);
++	if (!wayland) {
++		return std::nullopt;
++	}
++	auto* queue = wl_display_create_queue(wayland->display);
++	if (queue == nullptr) {
++		return std::nullopt;
++	}
++	InfoState  q;
++	const bool ok = QueryPreferred(wayland->display, queue, wayland->surface, q);
++	wl_event_queue_destroy(queue);
++	if (!ok) {
++		std::printf("Wayland color management: no preferred image description for the window\n");
++		return std::nullopt;
++	}
++
++	const uint32_t max      = q.max_cll != 0 ? q.max_cll : (q.target_max != 0 ? q.target_max : q.max_lum);
++	const uint32_t max_fall = q.max_fall != 0 ? std::min(q.max_fall, max) : max;
++	const uint32_t min      = q.target_max != 0 ? q.target_min : q.min_lum;
++	if (max == 0 || q.reference_lum == 0) {
++		return std::nullopt;
++	}
++
++	WaylandColorVolume volume;
++	volume.max_luminance            = static_cast<float>(max);
++	volume.max_full_frame_luminance = static_cast<float>(max_fall);
++	volume.min_luminance            = static_cast<float>(min) * 0.0001f;
++	volume.reference_luminance      = static_cast<float>(q.reference_lum);
++	if (q.has_target_primaries) {
++		for (size_t i = 0; i < volume.primaries.size(); i++) {
++			volume.primaries[i] = static_cast<float>(q.target_primaries[i]) / 1000000.0f;
++		}
++		volume.has_primaries = true;
++	}
++	std::printf("Wayland display: max = %u, max full frame = %u, min = %g, reference = %u nits\n", max,
++	     max_fall, static_cast<double>(min) * 0.0001, q.reference_lum);
++	return volume;
++}
++
++struct WaylandColorSurface::Impl {
++	wl_display*                      display = nullptr;
++	wl_surface*                      surface = nullptr;
++	wl_event_queue*                  queue   = nullptr;
++	wp_color_manager_v1*             manager = nullptr;
++	wp_color_management_surface_v1*  color   = nullptr;
++	ManagerState                     state;
++
++	~Impl() {
++		if (color != nullptr) {
++			wp_color_management_surface_v1_destroy(color);
++		}
++		if (manager != nullptr) {
++			wp_color_manager_v1_destroy(manager);
++		}
++		if (queue != nullptr) {
++			wl_display_flush(display);
++			wl_event_queue_destroy(queue);
++		}
++	}
++
++	[[nodiscard]] bool Has(uint32_t bits, uint32_t value) const { return (bits & (1u << value)) != 0; }
++};
++
++WaylandColorSurface::WaylandColorSurface(std::unique_ptr<Impl> impl): m_impl(std::move(impl)) {}
++
++WaylandColorSurface::~WaylandColorSurface() = default;
++
++std::unique_ptr<WaylandColorSurface> WaylandColorSurface::Create(SDL_Window* window) {
++	const auto wayland = GetWaylandWindow(window);
++	if (!wayland) {
++		return nullptr;
++	}
++	auto impl     = std::make_unique<Impl>();
++	impl->display = wayland->display;
++	impl->surface = wayland->surface;
++	impl->queue   = wl_display_create_queue(impl->display);
++	if (impl->queue == nullptr) {
++		return nullptr;
++	}
++	impl->manager = BindManager(impl->display, impl->queue, impl->state);
++	if (impl->manager == nullptr) {
++		return nullptr;
++	}
++	return std::unique_ptr<WaylandColorSurface>(new WaylandColorSurface(std::move(impl)));
++}
++
++bool WaylandColorSurface::SupportsPq() const noexcept {
++	const auto& s = m_impl->state;
++	return m_impl->Has(s.features, WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC) &&
++	       m_impl->Has(s.features, WP_COLOR_MANAGER_V1_FEATURE_SET_LUMINANCES) &&
++	       m_impl->Has(s.tfs, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ) &&
++	       m_impl->Has(s.primaries, WP_COLOR_MANAGER_V1_PRIMARIES_BT2020);
++}
++
++bool WaylandColorSurface::SetPq(const WaylandPqDescription& d) {
++	auto& impl = *m_impl;
++	if (!SupportsPq()) {
++		return false;
++	}
++	// The protocol rejects luminances whose maximum or reference do not exceed the minimum.
++	const uint32_t min_lum   = ToTenThousandthNits(d.min_luminance);
++	const uint32_t reference = ToNits(d.reference_luminance);
++	const uint32_t max_cll   = ToNits(d.max_luminance);
++	const uint32_t max_fall  = std::min(ToNits(d.max_full_frame_luminance), max_cll);
++
++	auto* creator = wp_color_manager_v1_create_parametric_creator(impl.manager);
++	wp_image_description_creator_params_v1_set_tf_named(
++	    creator, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ);
++	wp_image_description_creator_params_v1_set_primaries_named(creator,
++	                                                           WP_COLOR_MANAGER_V1_PRIMARIES_BT2020);
++	// PQ takes its maximum as the minimum plus 10000 nits whatever is sent.
++	wp_image_description_creator_params_v1_set_luminances(creator, min_lum, 10000, reference);
++	if (impl.Has(impl.state.features, WP_COLOR_MANAGER_V1_FEATURE_SET_MASTERING_DISPLAY_PRIMARIES)) {
++		if (d.mastering_primaries && ValidPrimaries(*d.mastering_primaries)) {
++			const auto& p = *d.mastering_primaries;
++			wp_image_description_creator_params_v1_set_mastering_display_primaries(
++			    creator, ToMillionth(p[0]), ToMillionth(p[1]), ToMillionth(p[2]), ToMillionth(p[3]),
++			    ToMillionth(p[4]), ToMillionth(p[5]), ToMillionth(p[6]), ToMillionth(p[7]));
++		}
++		wp_image_description_creator_params_v1_set_mastering_luminance(creator, min_lum, max_cll);
++	}
++	wp_image_description_creator_params_v1_set_max_cll(creator, max_cll);
++	wp_image_description_creator_params_v1_set_max_fall(creator, max_fall);
++	auto* description = wp_image_description_creator_params_v1_create(creator);
++
++	const bool ready = WaitForDescription(impl.display, impl.queue, description);
++	if (ready) {
++		if (impl.color == nullptr) {
++			impl.color = wp_color_manager_v1_get_surface(impl.manager, impl.surface);
++		}
++		wp_color_management_surface_v1_set_image_description(
++		    impl.color, description, WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
++		std::printf("Wayland image description: PQ BT.2020, reference = %u, max cll = %u, max fall = %u, "
++		     "min = %g nits\n",
++		     reference, max_cll, max_fall, static_cast<double>(min_lum) * 0.0001);
++	}
++	wp_image_description_v1_destroy(description);
++	wl_display_flush(impl.display);
++	return ready;
++}
++
++void WaylandColorSurface::Detach() {
++	auto& impl = *m_impl;
++	if (impl.color != nullptr) {
++		wp_color_management_surface_v1_destroy(impl.color);
++		impl.color = nullptr;
++		wl_display_flush(impl.display);
++	}
++}
++
++} // namespace Libs::Graphics
++
++#else
++
++namespace Libs::Graphics {
++
++struct WaylandColorSurface::Impl {};
++
++WaylandColorSurface::WaylandColorSurface(std::unique_ptr<Impl> impl): m_impl(std::move(impl)) {}
++
++WaylandColorSurface::~WaylandColorSurface() = default;
++
++std::optional<WaylandColorVolume> WaylandQueryColorVolume(SDL_Window* /*window*/) {
++	return std::nullopt;
++}
++
++std::unique_ptr<WaylandColorSurface> WaylandColorSurface::Create(SDL_Window* /*window*/) {
++	return nullptr;
++}
++
++bool WaylandColorSurface::SupportsPq() const noexcept {
++	return false;
++}
++
++bool WaylandColorSurface::SetPq(const WaylandPqDescription& /*description*/) {
++	return false;
++}
++
++void WaylandColorSurface::Detach() {}
++
++} // namespace Libs::Graphics
++
++#endif
+diff --git a/src/graphics/presentation/window/waylandColor.h b/src/graphics/presentation/window/waylandColor.h
+new file mode 100644
+index 00000000..1d57a765
+--- /dev/null
++++ b/src/graphics/presentation/window/waylandColor.h
+@@ -0,0 +1,69 @@
++#ifndef EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_WAYLANDCOLOR_H_
++#define EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_WAYLANDCOLOR_H_
++
++#include "common/common.h"
++
++#include <array>
++#include <memory>
++#include <optional>
++
++struct SDL_Window;
++
++namespace Libs::Graphics {
++
++// The color volume a Wayland compositor presents for a window, as its preferred image
++// description reports it, in nits.
++struct WaylandColorVolume {
++	float min_luminance            = 0.0f;
++	float max_luminance            = 0.0f;
++	float max_full_frame_luminance = 0.0f;
++	// The output's reference white, the level SDR white is shown at.
++	float reference_luminance = 0.0f;
++	// Red, green, blue and white CIE 1931 xy coordinates of the display's target gamut.
++	std::array<float, 8> primaries {};
++	bool                 has_primaries = false;
++};
++
++// Asks the compositor for the window surface's preferred image description; empty outside
++// Wayland, without wp_color_manager_v1, or when the description reports no luminance.
++[[nodiscard]] std::optional<WaylandColorVolume> WaylandQueryColorVolume(SDL_Window* window);
++
++// A PQ BT.2020 image description. Its reference white is the level PQ content is anchored to, so
++// a reference equal to the output's reference white presents PQ nits unscaled.
++struct WaylandPqDescription {
++	float min_luminance            = 0.005f;
++	float max_luminance            = 1000.0f;
++	float max_full_frame_luminance = 1000.0f;
++	float reference_luminance      = 203.0f;
++	// Mastering display primaries, red, green, blue and white CIE 1931 xy coordinates.
++	std::optional<std::array<float, 8>> mastering_primaries;
++};
++
++// The window surface's wp_color_management_surface_v1, for swapchains whose color space
++// (VK_COLOR_SPACE_PASS_THROUGH_EXT) leaves the image description to the application.
++class WaylandColorSurface final {
++public:
++	// Empty outside Wayland or without wp_color_manager_v1.
++	[[nodiscard]] static std::unique_ptr<WaylandColorSurface> Create(SDL_Window* window);
++	~WaylandColorSurface();
++	KYTY_CLASS_NO_COPY(WaylandColorSurface);
++
++	// The compositor takes parametric PQ BT.2020 descriptions with a reference white.
++	[[nodiscard]] bool SupportsPq() const noexcept;
++	// Sets the description on the window surface, effective with its next commit.
++	[[nodiscard]] bool SetPq(const WaylandPqDescription& description);
++	// Destroys the color management surface; Vulkan WSI creates its own for other color spaces,
++	// and a wl_surface may have only one.
++	void Detach();
++
++	struct Impl;
++
++private:
++	explicit WaylandColorSurface(std::unique_ptr<Impl> impl);
++
++	std::unique_ptr<Impl> m_impl;
++};
++
++} // namespace Libs::Graphics
++
++#endif /* EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_WAYLANDCOLOR_H_ */
+diff --git a/src/graphics/presentation/window/window.cpp b/src/graphics/presentation/window/window.cpp
+index 333889a7..38e00515 100644
+--- a/src/graphics/presentation/window/window.cpp
++++ b/src/graphics/presentation/window/window.cpp
+@@ -17,15 +17,23 @@
+ #include "graphics/presentation/performanceOverlay.h"
+ #include "graphics/presentation/renderDoc.h"
+ #include "graphics/presentation/systemOverlay.h"
++#include "graphics/presentation/presenter.h"
+ #include "graphics/presentation/videoOut.h"
++#include "graphics/presentation/window/hdrCalibration.h"
+ #include "graphics/presentation/window/hostInput.h"
++#include "graphics/presentation/window/waylandColor.h"
+ #include "graphics/presentation/window/windowInternal.h"
+ #include "kytyGitVersion.h"
+ #include "libs/controller.h"
+ #include "loader/systemContent.h"
+ 
+ #include <SDL3/SDL.h>
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdio>
+ #include <cstdlib>
++#include <optional>
+ #include <cstring>
+ #include <filesystem>
+ #include <fmt/format.h>
+@@ -137,6 +145,67 @@ namespace {
+ 
+ std::unique_ptr<WindowContext> g_window;
+ 
++Common::Mutex                       g_luminance_mutex;
++// What the host reports for the window's display.
++DisplayLuminance                    g_display_luminance;
++// What the title is told: the display's values with the configured and calibrated overrides.
++DisplayLuminance                    g_luminance;
++std::optional<std::array<float, 8>> g_display_primaries;
++std::optional<float>                g_display_reference;
++std::optional<float>                g_calibrated_peak;
++std::optional<float>                g_calibrated_full_frame;
++std::atomic<uint64_t>               g_display_volume_revision {1};
++
++// KYTY_GPU_HDR_PEAK_NITS / KYTY_GPU_HDR_FULL_FRAME_NITS: unset or 0 keeps the display's value.
++float EnvironmentNits(const char* name) {
++	const char* text  = std::getenv(name);
++	const float value = text != nullptr ? std::strtof(text, nullptr) : 0.0f;
++	return value >= 1.0f && value <= 10000.0f ? value : 0.0f;
++}
++
++// Calibration takes precedence over the environment, which takes precedence over the display.
++void UpdateLuminanceLocked() {
++	static const float peak_override       = EnvironmentNits("KYTY_GPU_HDR_PEAK_NITS");
++	static const float full_frame_override = EnvironmentNits("KYTY_GPU_HDR_FULL_FRAME_NITS");
++	DisplayLuminance   luminance           = g_display_luminance;
++	if (g_calibrated_peak) {
++		luminance.max = *g_calibrated_peak;
++	} else if (peak_override != 0.0f) {
++		luminance.max = peak_override;
++	}
++	if (g_calibrated_full_frame) {
++		luminance.max_full_frame = *g_calibrated_full_frame;
++	} else if (full_frame_override != 0.0f) {
++		luminance.max_full_frame = full_frame_override;
++	}
++	luminance.max_full_frame = std::min(luminance.max_full_frame, luminance.max);
++	g_luminance              = luminance;
++	g_display_volume_revision.fetch_add(1, std::memory_order_release);
++	std::printf("HDR luminance for the title: max full frame = %g, max = %g, min = %g nits\n",
++	            luminance.max_full_frame, luminance.max, luminance.min);
++	std::fflush(stdout);
++}
++
++// On Wayland the compositor's preferred image description for the window gives the volume;
++// elsewhere the defaults apply.
++void RefreshDisplayLuminance(SDL_Window* window) {
++	DisplayLuminance                    luminance;
++	std::optional<std::array<float, 8>> primaries;
++	std::optional<float>                reference;
++	if (const auto volume = WaylandQueryColorVolume(window)) {
++		luminance = {volume->max_full_frame_luminance, volume->max_luminance, volume->min_luminance};
++		reference = volume->reference_luminance;
++		if (volume->has_primaries) {
++			primaries = volume->primaries;
++		}
++	}
++	Common::LockGuard lock(g_luminance_mutex);
++	g_display_luminance = luminance;
++	g_display_primaries = primaries;
++	g_display_reference = reference;
++	UpdateLuminanceLocked();
++}
++
+ } // namespace
+ 
+ constexpr const char* KYTY_SDL_WINDOW_CAPTION = "Game";
+@@ -418,6 +487,12 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
+ 			break;
+ 		}
+ 
++		case SDL_EVENT_WINDOW_HDR_STATE_CHANGED:
++			if (Config::HdrEnabled()) {
++				RefreshDisplayLuminance(window);
++			}
++			break;
++
+ 		case SDL_EVENT_WINDOW_MOVED:
+ 			LOGF("Window %" PRIu32 " moved to %" PRId32 ",%" PRId32 "\n", window_event.windowID,
+ 			     window_event.data1, window_event.data2);
+@@ -514,6 +589,9 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
+ void WindowContext::ProcessEvent(double time_s) {
+ 	auto& game  = loop;
+ 	auto* event = &game.event;
++	if (Config::HdrEnabled() && HdrCalibrationProcessEvent(window, *event)) {
++		return;
++	}
+ 	if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
+ 		const bool pressed = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat == 0;
+ 		switch (event->key.key) {
+@@ -904,6 +982,9 @@ static void WindowCreate(WindowContext& context) {
+ 	}
+ 
+ 	SDL_SetWindowPosition(context.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
++	if (Config::HdrEnabled()) {
++		RefreshDisplayLuminance(context.window);
++	}
+ 	HostInputInit(context.window);
+ 	InitializeSystemOverlayInput(context.window);
+ 	context.UpdateIcon();
+@@ -1043,6 +1124,10 @@ void WindowContext::UpdateIcon() {
+ }
+ 
+ void WindowContext::UpdateTitle(uint64_t frame_num, double current_fps) {
++	if (const auto calibration = HdrCalibrationTitle()) {
++		SDL_SetWindowTitle(window, calibration->c_str());
++		return;
++	}
+ 	static char title[128];
+ 	static char title_id[12];
+ 	static char app_ver[12];
+@@ -1086,4 +1171,35 @@ void WindowContext::UpdateTitle(uint64_t frame_num, double current_fps) {
+ 	}
+ }
+ 
++DisplayLuminance WindowGetDisplayLuminance() {
++	Common::LockGuard lock(g_luminance_mutex);
++	return g_luminance;
++}
++
++std::optional<std::array<float, 8>> WindowGetDisplayPrimaries() {
++	Common::LockGuard lock(g_luminance_mutex);
++	return g_display_primaries;
++}
++
++uint64_t WindowGetDisplayVolumeRevision() {
++	return g_display_volume_revision.load(std::memory_order_acquire);
++}
++
++std::optional<float> WindowGetDisplayReferenceLuminance() {
++	Common::LockGuard lock(g_luminance_mutex);
++	return g_display_reference;
++}
++
++void WindowSetHdrCalibration(std::optional<float> peak, std::optional<float> full_frame) {
++	Common::LockGuard lock(g_luminance_mutex);
++	g_calibrated_peak       = peak;
++	g_calibrated_full_frame = full_frame;
++	UpdateLuminanceLocked();
++}
++
++bool WindowHdrOutputSupported() {
++	return Config::HdrEnabled() && g_window != nullptr && g_window->presenter != nullptr &&
++	       g_window->presenter->IsHdrSupported();
++}
++
+ } // namespace Libs::Graphics
+diff --git a/src/graphics/presentation/window/windowInternal.h b/src/graphics/presentation/window/windowInternal.h
+index 91591555..952ee693 100644
+--- a/src/graphics/presentation/window/windowInternal.h
++++ b/src/graphics/presentation/window/windowInternal.h
+@@ -7,9 +7,11 @@
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ 
++#include <array>
+ #include <atomic>
+ #include <cstdint>
+ #include <memory>
++#include <optional>
+ #include <vector>
+ 
+ namespace Libs::Graphics {
+@@ -101,6 +103,14 @@ private:
+ 	void RefreshSizeFromWindow();
+ };
+ 
++// Red, green, blue and white CIE 1931 xy coordinates of the game window's display, when the host
++// reports them.
++[[nodiscard]] std::optional<std::array<float, 8>> WindowGetDisplayPrimaries();
++// The display's reference white, the level SDR white is shown at, when the host reports it.
++[[nodiscard]] std::optional<float> WindowGetDisplayReferenceLuminance();
++// Overrides the peak and full-screen luminance for the rest of the session (F9 calibration).
++void WindowSetHdrCalibration(std::optional<float> peak, std::optional<float> full_frame);
++
+ } // namespace Libs::Graphics
+ 
+ #endif // EMULATOR_SRC_GRAPHICS_PRESENTATION_WINDOW_WINDOWINTERNAL_H_
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 107b44ab..54e39bb3 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -45,6 +45,7 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdarg>
++#include <cstddef>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -634,6 +635,12 @@ void RendererThread() {
+ 			options.fullscreen_enabled  = true;
+ 			options.hide_cursor_enabled = true;
+ 		}
++		// KYTY_GPU_HDR=1: offer HDR10 to the game when the window's surface can present it. On
++		// Wayland the frames go out through VK_COLOR_SPACE_PASS_THROUGH_EXT with a PQ description
++		// whose reference white is the output's, so the compositor shows the encoded nits.
++		if (const char* hdr = std::getenv("KYTY_GPU_HDR"); hdr != nullptr && hdr[0] == '1') {
++			options.hdr_enabled = true;
++		}
+ 		if (const char* rumble = std::getenv("ASTROHYBRID_RUMBLE_SCALE"); rumble != nullptr && rumble[0] != '\0') {
+ 			options.controller_vibration_intensity =
+ 			    static_cast<uint32_t>(std::clamp(std::atoi(rumble), 0, 100));
+@@ -900,16 +907,56 @@ const KytyGpuApi g_api = {
+ #if !defined(_WIN32)
+ // The two libSceAgcDriver exports that are AnyPS5 host calls instead of Kyty implementations.
+ // kyty_gpu.so is installed as libSceAgcDriver.prx, so it must export them too.
++// AnyPS5's AgcDriver::HostHdrStatus (prx/libSceAgcDriver/Execution/include/HostHdr.hpp), which
++// libSceSystemService reads for sceSystemServiceGetHdrToneMapLuminance.
++struct AstroHostDisplayHdr {
++	bool  hdr                   = false;
++	float maxLuminance          = 0.0f;
++	float minLuminance          = 0.0f;
++	float maxFullFrameLuminance = 0.0f;
++};
++struct AstroHostHdrStatus {
++	bool                available    = false;
++	bool                surfaceHdr10 = false;
++	AstroHostDisplayHdr display {};
++	uint64_t            generation          = 0;
++	uint64_t            displayGeneration   = 0;
++	float               reportedToneMapPeak = 0.0f;
++};
++static_assert(sizeof(AstroHostHdrStatus) == 48 && offsetof(AstroHostHdrStatus, display) == 4 &&
++              offsetof(AstroHostHdrStatus, generation) == 24 &&
++              offsetof(AstroHostHdrStatus, reportedToneMapPeak) == 40);
++
+ extern "C" void KytyGpuAstroHdr(void* status) {
+ 	if (g_host_module == nullptr) {
+ 		(void)FindHost();
+ 	}
+-	if (g_host_module == nullptr) {
+-		return;
++	if (g_host_module != nullptr) {
++		using Fn = void (*)(void*);
++		if (auto fn = reinterpret_cast<Fn>(dlsym(g_host_module, "AstroHybridHostHdr_nid_no_patch"))) {
++			fn(status);
++		}
+ 	}
+-	using Fn = void (*)(void*);
+-	if (auto fn = reinterpret_cast<Fn>(dlsym(g_host_module, "AstroHybridHostHdr_nid_no_patch"))) {
+-		fn(status);
++	// The window is Kyty's, so the HDR output and the display's volume are Kyty's to report.
++	if (status != nullptr && Libs::Graphics::WindowHdrOutputSupported()) {
++		auto*      s         = static_cast<AstroHostHdrStatus*>(status);
++		const auto luminance = Libs::Graphics::WindowGetDisplayLuminance();
++		const auto revision  = Libs::Graphics::WindowGetDisplayVolumeRevision();
++		s->available         = true;
++		s->surfaceHdr10      = true;
++		s->display           = {true, luminance.max, luminance.min, luminance.max_full_frame};
++		s->generation        = revision;
++		s->displayGeneration = revision;
++		// Once per display volume: what the title is told when it asks.
++		static std::atomic<uint64_t> logged_revision {0};
++		static std::atomic<uint32_t> queries {0};
++		const auto                   count = queries.fetch_add(1, std::memory_order_relaxed) + 1;
++		if (logged_revision.exchange(revision, std::memory_order_relaxed) != revision) {
++			std::printf("HDR tone map luminance for the title (query %u): max full frame = %g, max = %g, "
++			            "min = %g nits\n",
++			            count, luminance.max_full_frame, luminance.max, luminance.min);
++			std::fflush(stdout);
++		}
+ 	}
+ }
+ 
+-- 
+2.0
+

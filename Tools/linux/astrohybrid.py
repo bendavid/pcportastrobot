@@ -269,6 +269,18 @@ def cmd_run(args: argparse.Namespace) -> int:
         # Run Kyty's upload DMA on an async compute queue (Linux patch 0004): RADV exposes no
         # transfer-only queue, so it was off on AMD. ~+7% at 4K. KYTY_UPLOAD_DMA_COMPUTE=0 (or --env) opts out.
         env.setdefault("KYTY_UPLOAD_DMA_COMPUTE", "1")
+        # Kyty's engine preset (Jetsku int21 u59-preset.json), which the Windows launcher puts into
+        # every game's environment: without it Kyty runs on its code defaults (no CP recorder or
+        # sequencer thread, no draw runs), about half the frame rate in Sky Garden (30 vs 60 FPS,
+        # 2026-11-29). Variables already set (and --env) win; ASTROHYBRID_KYTY_PRESET=0 skips it.
+        if env.get("ASTROHYBRID_KYTY_PRESET", "1") != "0":
+            for preset in (run / "u59-preset.json",
+                           ROOT / "Tools" / "KytyPS5-jetsku" / "tools" / "u59-preset.json"):
+                if preset.is_file():
+                    for name, value in json.loads(preset.read_text(encoding="utf-8")).items():
+                        env.setdefault(name, value)
+                    log(f"== Kyty preset: {preset}")
+                    break
     for name, value in args.env:
         env[name] = value
     if args.hybrid:

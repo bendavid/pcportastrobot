@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 29 Nov 2026 22:30:00 +0100
+Subject: [PATCH] linux: a frame limit presents ready flips in every present
+ mode
+
+With a frame limit (ASTROHYBRID_FPS_LIMIT, any value including "unlimited")
+the vblank thread presented ready flips as they arrived, between virtual
+vblanks, only in Immediate mode. In Mailbox and FIFO it still presented one
+flip per virtual vblank (60 Hz), so a 90 / 120 FPS limit or "No limit" stayed
+at 60 FPS with vsync. Now a frame limit uses the absolute vblank timeline and
+presents ready flips in every mode; without a limit nothing changes.
+
+Mailbox gives a tear-free uncapped rate with adaptive sync. Sky Garden, PS5
+Pro mode + FSR 4, windowed on KWin: Mailbox 61 fps (present 0.1 ms),
+Immediate 62. FIFO works too but blocks the vblank thread in vkQueuePresentKHR
+until the compositor takes the frame (20 fps while KWin did not show the
+window).
+---
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+index 12d503ff..0a1a75ce 100644
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -876,7 +876,7 @@ void VideoOutDriver::Impl::VblankEnd() {
+ // is missed is skipped instead of repaid: the default timeline carries the overrun forward as
+ // negative wait, so an over-budget frame is followed by back-to-back vblanks that keep the average
+ // rate exact (what games pacing from vblank counts rely on) but bunch guest flips together. In
+-// PresentMode::Immediate the switch also presents ready flips between vblanks (polling every
++// PresentMode::Immediate (and with a frame limit, in any mode) the switch also presents ready flips between vblanks (polling every
+ // <= 500 us) instead of only at a vblank. The timeline restarts when the switch turns on or the
+ // refresh rate changes. Independent of KYTY_PRESENT_PORT_UNLOCKED, which only changes FlipQueue::Flip.
+ static Live::Switch g_present_abs_vblank("KYTY_PRESENT_ABS_VBLANK", Live::ParseDefaultOff);
+@@ -1103,8 +1103,13 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 		                                        ? g_custom_frame_limit.load(std::memory_order_relaxed)
+ 		                                        : FRAME_LIMITS[choice])
+ 		                                 : 0u;
+-		const bool absolute = g_present_abs_vblank.On() ||
+-		                      (limit_enabled && Config::GetPresentMode() == Config::PresentMode::Immediate);
++		// With a frame limit (any value, "No limit" too) ready flips present as they arrive, between
++		// virtual vblanks, in every present mode: FIFO (vsync) then waits for the display's own
++		// refresh (with adaptive sync, the frame's), not for the virtual vblank. Only Immediate did
++		// this before, so FIFO and Mailbox stayed at the vblank rate (60 FPS) even at a 90 / 120 FPS
++		// limit or "No limit". Without a limit flips still present at the virtual vblank.
++		const bool present_ready = limit_enabled || Config::GetPresentMode() == Config::PresentMode::Immediate;
++		const bool absolute      = g_present_abs_vblank.On() || limit_enabled;
+ 		bool       behind      = false; // a vblank deadline was missed: may present a blank frame
+ 		uint64_t   frame_begin = 0;
+ 		uint64_t   period      = 1;
+@@ -1131,8 +1136,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 					deadline = deadline_for(++abs_index);
+ 				}
+ 			}
+-			if (Config::GetPresentMode() == Config::PresentMode::Immediate &&
+-			    !m_presenter.IsGuestPaused()) {
++			if (present_ready && !m_presenter.IsGuestPaused()) {
+ 				// Present each ready flip as it arrives; the guest's vblank events keep their clock.
+ 				while (!token.stop_requested() &&
+ 				       Common::Timer::QueryPerformanceCounter() < deadline) {
+-- 
+2.0
+

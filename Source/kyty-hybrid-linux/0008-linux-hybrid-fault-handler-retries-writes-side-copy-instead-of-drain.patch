@@ -1,0 +1,153 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 29 Nov 2026 21:30:00 +0100
+Subject: [PATCH] linux: hybrid fault handler retries writes (side copy instead
+ of a GPU drain)
+
+kyty_emulator's access-fault handler marks its faults as retried
+(FaultCost::RetriedFaultScope, runtimeLinker.cpp): the faulting instruction
+runs again when the handler returns, so a write fault on a GPU-owned page can
+take the side-copy path (KYTY_READBACK_SIDE_WRITES, default on). The bridge's
+handler (BridgeGuestAccessFault) did not, so in AstroHybrid every such write
+was served by a drain: the command processor waited for the GPU to finish
+everything queued, and the GPU then idled until it resumed.
+
+Astro Bot makes one such write per frame (a vector store at 0x74d5193 into a
+page the GPU also writes): a ~2 ms GPU bubble before the frame's indirect
+dispatches. Sky Garden, PS5 Pro mode with PSSR on FSR 4 (interleaved runs,
+KYTY_READBACK_SIDE_WRITES=0 restores the drain): 55/55/58/58 -> 59/60/60 fps
+median, GPU busy 91% -> 94%; drains per frame 1.0-1.4 -> 0 (KYTY_CP_GAP_STATS).
+
+KYTY_DRAIN_WRITE_LOG=1 (diagnostic, Linux) prints each guest write that is
+still served by a drain: range, path, thread, faulting instruction and the
+caller chain (module+offset).
+---
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 5932457..7e70d83 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -611,6 +611,11 @@ bool BridgeGuestAccessFault(const Common::HostException::ExceptionInfo& info) {
+ 	(void)guest_loads;
+ #endif
+ 	const GuestLoad::FaultScope guest_load(guest_code ? info.native_context : nullptr);
++	// The faulting instruction runs again when this handler returns, as in kyty_emulator's handler
++	// (runtimeLinker.cpp): a write fault on a GPU-owned page may then take the side-copy path
++	// (KYTY_READBACK_SIDE_WRITES, default on) instead of draining the GPU. Without the scope every
++	// such write drained: in Astro Bot one per frame, a ~2 ms GPU bubble.
++	const Libs::Graphics::FaultCost::RetriedFaultScope retried;
+ 	return Libs::LibKernel::Memory::HandleGpuFault(access, info.access_violation_vaddr);
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index a7c9ee6..84e6423 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -38,6 +38,10 @@
+ 
+ #include <algorithm>
+ #include <bit>
++#if defined(__linux__)
++#include <dlfcn.h>
++#include <execinfo.h>
++#endif
+ #if defined(_WIN32)
+ #include <intrin.h>
+ #else
+@@ -1915,7 +1919,76 @@ private:
+ 
+ } // namespace
+ 
++#if defined(__linux__)
++namespace {
++// KYTY_DRAIN_WRITE_LOG=1 (diagnostic, default off): a guest write that ReadMemory serves with a
++// drain (the GPU finishes everything queued) prints one "Drain write" line (the first 64, then
++// every 256th): the range, the path, the writing thread, the instruction its fault recorded and
++// its caller chain (module+offset, or the address outside any module).
++struct DrainWriteContext {
++	uint64_t rip = 0;
++	int      thread_class = -1;
++	char     thread[32] {};
++	void*    frames[14] {};
++	int      depth = 0;
++};
++
++bool DrainWriteLogEnabled() {
++	static const bool enabled = [] {
++		const auto* value = std::getenv("KYTY_DRAIN_WRITE_LOG");
++		return value != nullptr && value[0] == '1';
++	}();
++	return enabled;
++}
++
++void CaptureDrainWrite(DrainWriteContext& context) {
++	context.rip          = FaultCost::FaultInstruction();
++	context.thread_class = FaultCost::DescribeThread(context.thread, sizeof(context.thread));
++	context.depth        = backtrace(context.frames, static_cast<int>(std::size(context.frames)));
++}
++
++void LogDrainWrite(const DrainWriteContext& context, const char* path, uint64_t vaddr, uint64_t size,
++                   bool retried_write, bool gpu_thread) {
++	static std::atomic<uint64_t> count {0};
++	const auto                   n = count.fetch_add(1, std::memory_order_relaxed);
++	if (n >= 64 && n % 256 != 0) {
++		return;
++	}
++	std::string chain;
++	for (int i = 1; i < context.depth; i++) {
++		Dl_info info {};
++		const auto address = reinterpret_cast<uintptr_t>(context.frames[i]);
++		if (dladdr(context.frames[i], &info) != 0 && info.dli_fname != nullptr) {
++			const char* name = std::strrchr(info.dli_fname, '/');
++			chain += fmt::format(" {}+0x{:x}", name != nullptr ? name + 1 : info.dli_fname,
++			                     address - reinterpret_cast<uintptr_t>(info.dli_fbase));
++		} else {
++			chain += fmt::format(" 0x{:x}", address);
++		}
++	}
++	std::printf("Drain write #%" PRIu64 ": 0x%" PRIx64 " size 0x%" PRIx64 " path %s retried %d gpu-thread %d "
++	            "thread %d:%s rip 0x%" PRIx64 " |%s\n",
++	            n, vaddr, size, path, retried_write ? 1 : 0, gpu_thread ? 1 : 0, context.thread_class,
++	            context.thread, context.rip, chain.c_str());
++	std::fflush(stdout);
++}
++} // namespace
++#endif
++
+ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool retried_write) {
++#if defined(__linux__)
++	DrainWriteContext drain_write;
++	if (is_write && DrainWriteLogEnabled()) {
++		CaptureDrainWrite(drain_write);
++	}
++	const auto log_drain_write = [&](const char* path) {
++		if (is_write && DrainWriteLogEnabled()) {
++			LogDrainWrite(drain_write, path, vaddr, size, retried_write, GuestGpu::IsGpuThread());
++		}
++	};
++#else
++	const auto log_drain_write = [](const char*) {};
++#endif
+ 	std::optional<ReadFaultDiagScope> diag;
+ 	if (ReadFaultDiag::Covers(vaddr, size) && !is_write && !GuestGpu::IsGpuThread()) {
+ 		diag.emplace(vaddr, m_scheduler.GetMasterSemaphore());
+@@ -2092,6 +2165,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+ 				NoteEagerRead(vaddr, size, gpu_thread);
+ 			}
+ 			CpGaps::Note(is_write ? CpGaps::Event::DrainWrite : CpGaps::Event::DrainOther);
++			log_drain_write("nonside");
+ 			ReadMemoryDrain(vaddr, size, is_write, trace);
+ 		});
+ 		record(std::nullopt);
+@@ -2158,6 +2232,9 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool
+ 			             : result == SideIssueResult::CurrentWriter ? CpGaps::Event::DrainCurrentWriter
+ 			             : result == SideIssueResult::Unbounded     ? CpGaps::Event::DrainUnbounded
+ 			                                                        : CpGaps::Event::DrainOther);
++			log_drain_write(result == SideIssueResult::CurrentWriter ? "side-current-writer"
++			                : result == SideIssueResult::Unbounded   ? "side-unbounded"
++			                                                         : "side-other");
+ 			ReadMemoryDrain(vaddr, size, is_write, trace);
+ 		}
+ 	});
+-- 
+2.0
+

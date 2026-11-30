@@ -269,6 +269,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         # Run Kyty's upload DMA on an async compute queue (Linux patch 0004): RADV exposes no
         # transfer-only queue, so it was off on AMD. ~+7% at 4K. KYTY_UPLOAD_DMA_COMPUTE=0 (or --env) opts out.
         env.setdefault("KYTY_UPLOAD_DMA_COMPUTE", "1")
+        # The DualSense trigger-effect state AnyPS5's libScePad computes from the game's effect and
+        # the trigger's travel (patch 0024). Astro Bot ignores trigger actions while the state reads 0
+        # (the frog gloves' punch, for one), and the library answers 0 unless this is 1. The Windows
+        # launchers set it (AppSettings.TriggerState, on by default); APS5_PAD_TRIGGER_STATE=0 opts out.
+        env.setdefault("APS5_PAD_TRIGGER_STATE", "1")
         # Kyty's engine preset (Jetsku int21 u59-preset.json), which the Windows launcher puts into
         # every game's environment: without it Kyty runs on its code defaults (no CP recorder or
         # sequencer thread, no draw runs), about half the frame rate in Sky Garden (30 vs 60 FPS,

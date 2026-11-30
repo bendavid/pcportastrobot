@@ -1,0 +1,2695 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 29 Nov 2026 20:00:00 +0100
+Subject: [PATCH] linux: PS5 Pro mode with PSSR on FidelityFX FSR 4
+
+ASTROHYBRID_PRO=1 runs a title that supports it (param.json ATTRIBUTE3 bit 22)
+in PS5 Pro (Trinity) mode, ported from upstream KytyPS5 (651ef73a, 02b17af3,
+e1292528, e35360fa, 94e2a686):
+
+- libPsml (PSSR, MFSR and MFSR2) from upstream, bound to Kyty through the
+  bridge's NID table (libScePsml_debug.prx becomes a kyty_gpu.so shim).
+- The PSSR packet (NOP with R_PSSR) is a new CP op (Pssr) through the
+  sequencer to the resolver; renderPssr.cpp resolves the textures and runs
+  FidelityFX or the bilinear fallback (gpu_pssr_linear.comp).
+- sceAgcGetIsTrinityMode/sceKernelIsTrinityMode follow the switch; Pro mode
+  gets 1216 MiB more direct memory (the game asks for a 4608 MiB texture pool).
+- The motion offset travels in the request instead of making it spatial-only:
+  Astro Bot renders motion vectors between jittered positions and passes the
+  jitter difference (offset == jitter - previous jitter on every frame; with a
+  still camera the background's motion times scale is -offset), so FidelityFX's
+  FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION reproduces it exactly.
+- PSSR's upscaler is the provider of ASTROHYBRID_FSR (fsr3|fsr4). The fsr4
+  provider may be ffx-vk-linux (AMD's SDK 2.4.0 Vulkan DLLs in-process): the
+  loader calls ffxvkLoad(<provider>/dlls). FSR 4 enables cooperative matrix
+  without float8 (INT8 model on RDNA2/3) plus 8/16-bit, dot-product, subgroup
+  and format-less storage image features where supported.
+- The base-mode temporal-pass hook also takes the 1:1 frames
+  (ASTROHYBRID_FSR4_ALLOW_1TO1=0 restores the skip) and resets its history only
+  for a frame gap or an output-size change (ASTROHYBRID_FSR4_RESET_ON_RESIZE=1
+  restores resets on render-size changes).
+- ASTROHYBRID_PSSR_PROBE=1 prints the motion vectors' median against the
+  offset; ASTROHYBRID_PSSR_UPSCALER=linear and ASTROHYBRID_PSSR_MV=plain for
+  comparisons.
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3b15c949..b02c6868 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -462,6 +462,7 @@ add_gpu_blit_shader(gpu_blit_depth_to_color32 gpu_blit_depth_to_color32.comp)
+ add_gpu_blit_shader(gpu_blit_color32_to_depth gpu_blit_color32_to_depth.frag)
+ add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
+ add_gpu_blit_shader(gpu_video_out_downscale gpu_video_out_downscale.frag)
++add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
+ add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
+ list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
+ 
+diff --git a/src/graphics/guest_gpu/command_processor/commandProcessor.h b/src/graphics/guest_gpu/command_processor/commandProcessor.h
+index 6dab6f50..fa50b4c0 100644
+--- a/src/graphics/guest_gpu/command_processor/commandProcessor.h
++++ b/src/graphics/guest_gpu/command_processor/commandProcessor.h
+@@ -216,6 +216,7 @@ public:
+ 
+ 	void WriteConstRam(uint32_t offset, const uint32_t* src, uint32_t dw_num);
+ 	void DumpConstRam(uint32_t* dst, uint32_t offset, uint32_t dw_num);
++	void ProcessPssr(const Pssr::Request& request);
+ 
+ 	template <typename T>
+ 	void WaitRegMem(uint32_t func, const T* addr, T ref, T mask, uint32_t poll, uint32_t wait_op);
+@@ -357,6 +358,7 @@ private:
+ 	CpSeq::Result ExecWaitRegMemSized(const CpSeq::WaitRegMemOp& op);
+ 	CpSeq::Result ExecWaitFlipDone(const CpSeq::WaitFlipDoneOp& op);
+ 	void          ExecDumpConstRam(const CpSeq::DumpConstRamOp& op, const uint32_t* src);
++	void          ExecPssr(const CpSeq::PssrOp& op);
+ 	CpSeq::Result ExecPredication(const CpSeq::PredicationOp& op);
+ 	CpSeq::Result ExecCondExec(const CpSeq::CondExecOp& op);
+ 	CpSeq::Result ExecBranch(const CpSeq::BranchOp& op);
+diff --git a/src/graphics/guest_gpu/command_processor/cpOps.cpp b/src/graphics/guest_gpu/command_processor/cpOps.cpp
+index 8ac843d8..9a1c8523 100644
+--- a/src/graphics/guest_gpu/command_processor/cpOps.cpp
++++ b/src/graphics/guest_gpu/command_processor/cpOps.cpp
+@@ -100,6 +100,7 @@ const char* OpKindName(OpKind kind) noexcept {
+ 		case OpKind::WaitRegMem: return "WaitRegMem";
+ 		case OpKind::WaitFlipDone: return "WaitFlipDone";
+ 		case OpKind::DumpConstRam: return "DumpConstRam";
++		case OpKind::Pssr: return "Pssr";
+ 		case OpKind::Predication: return "Predication";
+ 		case OpKind::CondExec: return "CondExec";
+ 		case OpKind::Branch: return "Branch";
+@@ -133,6 +134,7 @@ uint32_t PayloadSize(OpKind kind) noexcept {
+ 		case OpKind::WaitRegMem: return sizeof(WaitRegMemOp);
+ 		case OpKind::WaitFlipDone: return sizeof(WaitFlipDoneOp);
+ 		case OpKind::DumpConstRam: return sizeof(DumpConstRamOp);
++		case OpKind::Pssr: return sizeof(PssrOp);
+ 		case OpKind::Predication: return sizeof(PredicationOp);
+ 		case OpKind::CondExec: return sizeof(CondExecOp);
+ 		case OpKind::Branch: return sizeof(BranchOp);
+diff --git a/src/graphics/guest_gpu/command_processor/cpOps.h b/src/graphics/guest_gpu/command_processor/cpOps.h
+index 4babcd5f..9ad77d0e 100644
+--- a/src/graphics/guest_gpu/command_processor/cpOps.h
++++ b/src/graphics/guest_gpu/command_processor/cpOps.h
+@@ -44,6 +44,7 @@
+ 
+ #include "common/assert.h"
+ #include "common/common.h"
++#include "graphics/guest_gpu/pssr.h"
+ #include "graphics/host_gpu/renderer/commandStream.h"
+ 
+ #include <atomic>
+@@ -89,6 +90,7 @@ enum class OpKind : uint16_t {
+ 	WaitRegMem,
+ 	WaitFlipDone,
+ 	DumpConstRam,
++	Pssr,
+ 	// Lockstep ops: their result decides the front's parse (Result::value, Result::suspended).
+ 	Predication,
+ 	CondExec,
+@@ -356,6 +358,11 @@ struct DumpConstRamOp {
+ 	uint32_t dw_num = 0;
+ };
+ 
++// PSSR (libPsml's NOP packet with R_PSSR): the request, as words (payloads hold no floats).
++struct PssrOp {
++	uint32_t words[Pssr::RequestDwords] {};
++};
++
+ // SET_PREDICATION with a memory source (op 1: Z-pass counters, op 3: boolean). Result: suspended,
+ // or value = the new predicate skip state.
+ struct PredicationOp {
+@@ -430,7 +437,7 @@ static_assert(IsPayload<DrawIndexOp> && IsPayload<DrawAutoOp> && IsPayload<DrawI
+               IsPayload<EndOfPipeOp> && IsPayload<ReleaseMemOp> && IsPayload<EventWriteOp> &&
+               IsPayload<WriteDataOp> && IsPayload<ReferenceClockOp> && IsPayload<DmaDataOp> &&
+               IsPayload<LodStatsOp> && IsPayload<FlipOp> && IsPayload<WaitRegMemOp> &&
+-              IsPayload<WaitFlipDoneOp> && IsPayload<DumpConstRamOp> &&
++              IsPayload<WaitFlipDoneOp> && IsPayload<DumpConstRamOp> && IsPayload<PssrOp> &&
+               IsPayload<PredicationOp> && IsPayload<CondExecOp> && IsPayload<BranchOp> &&
+               IsPayload<ReadCheckOp> && IsPayload<StreamBeginOp> && IsPayload<StreamEndOp> &&
+               IsPayload<HandoffOp> && IsPayload<LockstepReadOp> && IsPayload<SkipSlotsOp>);
+@@ -458,6 +465,7 @@ KYTY_CPSEQ_PAYLOAD(Flip, FlipOp)
+ KYTY_CPSEQ_PAYLOAD(WaitRegMem, WaitRegMemOp)
+ KYTY_CPSEQ_PAYLOAD(WaitFlipDone, WaitFlipDoneOp)
+ KYTY_CPSEQ_PAYLOAD(DumpConstRam, DumpConstRamOp)
++KYTY_CPSEQ_PAYLOAD(Pssr, PssrOp)
+ KYTY_CPSEQ_PAYLOAD(Predication, PredicationOp)
+ KYTY_CPSEQ_PAYLOAD(CondExec, CondExecOp)
+ KYTY_CPSEQ_PAYLOAD(Branch, BranchOp)
+diff --git a/src/graphics/guest_gpu/command_processor/pm4Dispatch.cpp b/src/graphics/guest_gpu/command_processor/pm4Dispatch.cpp
+index 2b53be5b..b2f10838 100644
+--- a/src/graphics/guest_gpu/command_processor/pm4Dispatch.cpp
++++ b/src/graphics/guest_gpu/command_processor/pm4Dispatch.cpp
+@@ -234,6 +234,7 @@ constexpr auto MakeCustomOpcodeDispatchTable() {
+ 	g_cp_op_custom_func[Pm4::R_FLIP]           = CpOpFlip;
+ 	g_cp_op_custom_func[Pm4::R_RELEASE_MEM]    = CpOpReleaseMem;
+ 	g_cp_op_custom_func[Pm4::R_CONTEXT_STATE]  = CpOpContextState;
++	g_cp_op_custom_func[Pm4::R_PSSR]           = CpOpPssr;
+ 
+ 	return g_cp_op_custom_func;
+ }
+diff --git a/src/graphics/guest_gpu/command_processor/pm4Dispatch.h b/src/graphics/guest_gpu/command_processor/pm4Dispatch.h
+index 7979ebcd..9f505ec2 100644
+--- a/src/graphics/guest_gpu/command_processor/pm4Dispatch.h
++++ b/src/graphics/guest_gpu/command_processor/pm4Dispatch.h
+@@ -154,6 +154,7 @@ uint32_t CpOpDispatchReset(CommandProcessor&, uint32_t, const uint32_t*, uint32_
+ uint32_t CpOpWaitRegMem32(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
+ uint32_t CpOpWaitFlipDone(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
+ uint32_t CpOpPushMarker(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
++uint32_t CpOpPssr(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
+ uint32_t CpOpPopMarker(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
+ uint32_t CpOpWaitRegMem64(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
+ uint32_t CpOpFlip(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
+diff --git a/src/graphics/guest_gpu/command_processor/pm4Handlers.cpp b/src/graphics/guest_gpu/command_processor/pm4Handlers.cpp
+index 5d4b7f6e..821f058b 100644
+--- a/src/graphics/guest_gpu/command_processor/pm4Handlers.cpp
++++ b/src/graphics/guest_gpu/command_processor/pm4Handlers.cpp
+@@ -5,6 +5,7 @@
+ #include "common/stringUtils.h"
+ #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+ #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
++#include "graphics/guest_gpu/pssr.h"
+ #include "graphics/guest_gpu/graphicsRun.h"
+ #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+ #include "graphics/host_gpu/graphicContext.h"
+@@ -1903,6 +1904,18 @@ KYTY_CP_OP_PARSER(CpOpEventWriteEos) {
+ 	return 4;
+ }
+ 
++// PS5 Pro PSSR (libPsml): one upscale request, executed by the renderer (renderPssr.cpp).
++KYTY_CP_OP_PARSER(CpOpPssr) {
++	KYTY_PROFILER_FUNCTION();
++
++	const auto packet_dw = KYTY_PM4_LEN(cmd_id) - 1;
++	EXIT_NOT_IMPLEMENTED(packet_dw < Pssr::RequestDwords || packet_dw > dw);
++	Pssr::Request request {};
++	std::memcpy(&request, buffer, sizeof(request));
++	cp.ProcessPssr(request);
++	return packet_dw;
++}
++
+ KYTY_CP_OP_PARSER(CpOpFlip) {
+ 	KYTY_PROFILER_DETAIL_FUNCTION();
+ 
+diff --git a/src/graphics/guest_gpu/graphicsRun.cpp b/src/graphics/guest_gpu/graphicsRun.cpp
+index 3b0cb99a..124c5c94 100644
+--- a/src/graphics/guest_gpu/graphicsRun.cpp
++++ b/src/graphics/guest_gpu/graphicsRun.cpp
+@@ -1089,6 +1089,20 @@ void CommandProcessor::DumpConstRam(uint32_t* dst, uint32_t offset, uint32_t dw_
+ 	(void)Submit(op, m_const_ram + offset / 4, dw_num * static_cast<uint32_t>(sizeof(uint32_t)));
+ }
+ 
++void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
++	CpSeq::PssrOp op;
++	static_assert(sizeof(op.words) == sizeof(request));
++	std::memcpy(op.words, &request, sizeof(request));
++	(void)Submit(op);
++}
++
++void CommandProcessor::ExecPssr(const CpSeq::PssrOp& op) {
++	EXIT_NOT_IMPLEMENTED(IsAsyncComputeQueue());
++	Pssr::Request request {};
++	std::memcpy(&request, op.words, sizeof(request));
++	m_renderer.GetRenderExecutor().ProcessPssr(CurrentBuffer(), request);
++}
++
+ void CommandProcessor::ExecDumpConstRam(const CpSeq::DumpConstRamOp& op, const uint32_t* src) {
+ 	StreamCopyDefer::NoteGpuOnlyWrite(op.dst, uint64_t {op.dw_num} * 4u);
+ 	memcpy(reinterpret_cast<uint32_t*>(op.dst), src, static_cast<size_t>(op.dw_num) * 4);
+@@ -4690,6 +4704,7 @@ CpSeq::Result CommandProcessor::ExecuteOp(CpSeq::OpKind kind, const void* payloa
+ 			ExecDumpConstRam(*static_cast<const CpSeq::DumpConstRamOp*>(payload),
+ 			                 static_cast<const uint32_t*>(data));
+ 			break;
++		case OpKind::Pssr: ExecPssr(*static_cast<const CpSeq::PssrOp*>(payload)); break;
+ 		case OpKind::Predication:
+ 			return ExecPredication(*static_cast<const CpSeq::PredicationOp*>(payload));
+ 		case OpKind::CondExec: return ExecCondExec(*static_cast<const CpSeq::CondExecOp*>(payload));
+diff --git a/src/graphics/guest_gpu/pm4.h b/src/graphics/guest_gpu/pm4.h
+index f978ab61..2f120a16 100644
+--- a/src/graphics/guest_gpu/pm4.h
++++ b/src/graphics/guest_gpu/pm4.h
+@@ -92,6 +92,7 @@ constexpr uint32_t R_FLIP           = 0x17;
+ constexpr uint32_t R_RELEASE_MEM    = 0x18;
+ constexpr uint32_t R_DMA_DATA       = 0x19;
+ constexpr uint32_t R_CONTEXT_STATE  = 0x1A;
++constexpr uint32_t R_PSSR           = 0x1B;
+ 
+ constexpr uint32_t R_NUM = 0x3F + 1;
+ 
+diff --git a/src/graphics/guest_gpu/pssr.h b/src/graphics/guest_gpu/pssr.h
+new file mode 100644
+index 00000000..d150c0ce
+--- /dev/null
++++ b/src/graphics/guest_gpu/pssr.h
+@@ -0,0 +1,54 @@
++#ifndef EMULATOR_SRC_GRAPHICS_GUEST_GPU_PSSR_H_
++#define EMULATOR_SRC_GRAPHICS_GUEST_GPU_PSSR_H_
++
++#include "graphics/guest_gpu/gpu_defs.h"
++
++#include <cstdint>
++
++namespace Libs::Graphics::Pssr {
++
++enum Flags : uint32_t {
++	kReverseDepth = 1u << 0, // depth 1 is near
++	kAutoExposure = 1u << 1,
++	kReset        = 1u << 2, // the history is discarded
++	kSpatialOnly  = 1u << 3, // the inputs fit no temporal upscaler
++};
++
++// Zeroed depth, motion and exposure descriptors are absent inputs. Motion vectors times
++// motion_scale plus motion_offset are render-resolution pixels to the previous frame, y down,
++// without jitter; jitter is the sample offset from the pixel center in pixels, y down.
++// Astro Bot renders its motion vectors between jittered positions and passes the jitter
++// difference (this frame's minus the previous frame's) as motion_offset.
++struct Request {
++	uint32_t output[8];
++	uint32_t input[8];
++	uint32_t width;
++	uint32_t height;
++	uint32_t depth[8];
++	uint32_t motion[8];
++	uint32_t exposure[8];
++	uint64_t context; // owner of the history
++	uint32_t x;
++	uint32_t y;
++	float    jitter[2];
++	float    motion_scale[2];
++	float    motion_offset[2];
++	float    pre_exposure;
++	uint32_t flags;
++};
++
++constexpr uint32_t RequestDwords = sizeof(Request) / sizeof(uint32_t);
++static_assert(sizeof(Request) == 216);
++
++inline bool IsColorFormat(Prospero::BufferFormat format) {
++	switch (format) {
++		case Prospero::BufferFormat::k11_11_10Float:
++		case Prospero::BufferFormat::k10_11_11Float:
++		case Prospero::BufferFormat::k16_16_16_16Float: return true;
++		default: return false;
++	}
++}
++
++} // namespace Libs::Graphics::Pssr
++
++#endif // EMULATOR_SRC_GRAPHICS_GUEST_GPU_PSSR_H_
+diff --git a/src/graphics/host_gpu/renderer/fsr4.cpp b/src/graphics/host_gpu/renderer/fsr4.cpp
+index a516cb7a..db4d65ed 100644
+--- a/src/graphics/host_gpu/renderer/fsr4.cpp
++++ b/src/graphics/host_gpu/renderer/fsr4.cpp
+@@ -37,11 +37,7 @@ namespace Libs::Graphics {
+ namespace Fsr4 {
+ 
+ // Which upscaler to run, if any:
+-//   ASTROHYBRID_FSR=fsr4  (or the legacy ASTROHYBRID_FSR4=1) -> FSR 4.1.2
+-//   ASTROHYBRID_FSR=fsr3                                    -> FSR 3.1
+-// Anything else, or nothing, leaves the game's own upscale in place.
+-enum class Provider { None, Fsr3, Fsr4 };
+-
++// Which upscaler to run, if any (fsr4.h).
+ Provider Selected() {
+ 	static const Provider selected = [] {
+ 		const char* value = std::getenv("ASTROHYBRID_FSR");
+@@ -71,6 +67,8 @@ void RequiredExtensions(std::vector<const char*>& instance, std::vector<const ch
+ 	if (Fsr4::Selected() == Fsr4::Provider::Fsr3) {
+ 		return;
+ 	}
++	// FP8 (RDNA4) needs both; the INT8 model (RDNA2/3) runs without float8, which is then simply
++	// left out (CreateVulkan enables only available extensions).
+ 	device.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+ 	device.push_back(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
+ #else
+@@ -91,6 +89,7 @@ struct State {
+ 	PfnFfxCreateContext  create     = nullptr;
+ 	PfnFfxDestroyContext destroy    = nullptr;
+ 	PfnFfxDispatch       dispatch   = nullptr;
++	PfnFfxQuery          query      = nullptr;
+ 	ffxContext           context    = nullptr;
+ 	uint32_t             in_w       = 0;
+ 	uint32_t             in_h       = 0;
+@@ -142,7 +141,23 @@ bool LoadProvider(State& s) {
+ 		std::fflush(stdout);
+ 		return false;
+ 	}
++	// ffx-vk-linux (DuIslingr/ffx-vk-linux): AMD's Windows Vulkan DLLs in-process. Load them from
++	// <provider>/dlls explicitly (not through its FFXVK_DLL_DIR lazy path).
++	if (auto* load = reinterpret_cast<int (*)(const char*)>(dlsym(s.loader, "ffxvkLoad")); load != nullptr) {
++		const auto dlls  = directory + "/dlls";
++		const int  error = load(dlls.c_str());
++		if (error != 0) {
++			auto* message = reinterpret_cast<const char* (*)()>(dlsym(s.loader, "ffxvkError"));
++			std::printf("FSR4: ffx-vk-linux could not load AMD's DLLs from %s (%d: %s)\n", dlls.c_str(), error,
++			            message != nullptr && message() != nullptr ? message() : "?");
++			std::fflush(stdout);
++			return false;
++		}
++		std::printf("FSR4: AMD FidelityFX DLLs from %s through ffx-vk-linux\n", dlls.c_str());
++		std::fflush(stdout);
++	}
+ 	s.create = reinterpret_cast<PfnFfxCreateContext>(dlsym(s.loader, "ffxCreateContext"));
++	s.query  = reinterpret_cast<PfnFfxQuery>(dlsym(s.loader, "ffxQuery"));
+ 	s.destroy = reinterpret_cast<PfnFfxDestroyContext>(dlsym(s.loader, "ffxDestroyContext"));
+ 	s.dispatch = reinterpret_cast<PfnFfxDispatch>(dlsym(s.loader, "ffxDispatch"));
+ 	if (s.create == nullptr || s.destroy == nullptr || s.dispatch == nullptr) {
+@@ -153,6 +168,22 @@ bool LoadProvider(State& s) {
+ 	return true;
+ }
+ 
++} // namespace
++
++bool Fsr4::LoadProviderApi(Fsr4::ProviderApi* api) {
++	auto& s = Get();
++	if (api == nullptr || !Fsr4::Requested() || !LoadProvider(s)) {
++		return false;
++	}
++	api->create   = reinterpret_cast<void*>(s.create);
++	api->destroy  = reinterpret_cast<void*>(s.destroy);
++	api->dispatch = reinterpret_cast<void*>(s.dispatch);
++	api->query    = reinterpret_cast<void*>(s.query);
++	return true;
++}
++
++namespace {
++
+ bool CreateContext(State& s, const GraphicContext& graphics, uint32_t in_w, uint32_t in_h,
+                    uint32_t out_w, uint32_t out_h) {
+ 	if (s.create == nullptr) {
+@@ -470,7 +501,7 @@ bool RenderExecutor::TryFsr4Upscale(CommandBuffer& buffer, PreparedBindings& pix
+ 	// FSR4/game-upscaler image can be ruled out).
+ 	static const bool allow_1to1 = [] {
+ 		const char* value = std::getenv("ASTROHYBRID_FSR4_ALLOW_1TO1");
+-		return value != nullptr && std::strcmp(value, "1") == 0;
++		return value == nullptr || std::strcmp(value, "0") != 0;
+ 	}();
+ 	// The temporal pass does not always produce the 4K frame: in Sky Garden it upscales
+ 	// 1920x1080 to 2432x1368 and the final composite stretches that to 4K. Any upscaling
+@@ -595,8 +626,13 @@ bool RenderExecutor::TryFsr4Upscale(CommandBuffer& buffer, PreparedBindings& pix
+ 	desc.preExposure          = pre_exposure;
+ 	// A frame discontinuity is a reset, and so is a render-size change: the game's dynamic
+ 	// resolution switches often and the provider's history is not meant to cross scales.
++	// ASTROHYBRID_FSR4_RESET_ON_RESIZE=1: also reset when the render size changes (the old rule).
++	static const bool reset_on_resize = [] {
++		const char* value = std::getenv("ASTROHYBRID_FSR4_RESET_ON_RESIZE");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
+ 	desc.reset                = (s.last_frame != 0 && frame != s.last_frame + 1) ||
+-	                            (s.last_in_w != 0 && (in_w != s.last_in_w || in_h != s.last_in_h)) ||
++	                            (reset_on_resize && s.last_in_w != 0 && (in_w != s.last_in_w || in_h != s.last_in_h)) ||
+ 	                            (s.last_out_w != 0 && (out_w != s.last_out_w || out_h != s.last_out_h));
+ 	desc.cameraNear           = camera_near;
+ 	desc.cameraFar            = camera_far;
+diff --git a/src/graphics/host_gpu/renderer/fsr4.h b/src/graphics/host_gpu/renderer/fsr4.h
+index ddf0ae4f..99e4c911 100644
+--- a/src/graphics/host_gpu/renderer/fsr4.h
++++ b/src/graphics/host_gpu/renderer/fsr4.h
+@@ -9,9 +9,27 @@
+ // replaces the game's temporal upscale pass, like the DLSS path.
+ namespace Libs::Graphics::Fsr4 {
+ 
++//   ASTROHYBRID_FSR=fsr4  (or the legacy ASTROHYBRID_FSR4=1) -> FSR 4.1.2: fsr4/libamd_fidelityfx_loader_vk.so,
++//                         either a native provider or ffx-vk-linux, which runs AMD's SDK 2.4.0
++//                         Vulkan DLLs from fsr4/dlls (INT8 model on RDNA2/3, FP8 on RDNA4)
++//   ASTROHYBRID_FSR=fsr3  -> FSR 3.1: fsr3/libamd_fidelityfx_fsr3_vk.so
++// Anything else, or nothing, leaves the game's own upscale in place.
++enum class Provider { None, Fsr3, Fsr4 };
++
++[[nodiscard]] Provider Selected();
+ [[nodiscard]] bool Requested();
+ void RequiredExtensions(std::vector<const char*>& instance, std::vector<const char*>& device);
+ 
++// The selected provider's FFX entry points (ffxCreateContext, ffxDestroyContext, ffxDispatch,
++// ffxQuery); false when none is selected or it cannot be loaded. Loaded once per process.
++struct ProviderApi {
++	void* create   = nullptr;
++	void* destroy  = nullptr;
++	void* dispatch = nullptr;
++	void* query    = nullptr;
++};
++[[nodiscard]] bool LoadProviderApi(ProviderApi* api);
++
+ } // namespace Libs::Graphics::Fsr4
+ 
+ #endif // KYTY_GRAPHICS_HOST_GPU_RENDERER_FSR4_H_
+diff --git a/src/graphics/host_gpu/renderer/pssrUpscale.cpp b/src/graphics/host_gpu/renderer/pssrUpscale.cpp
+new file mode 100644
+index 00000000..0ac87e9f
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/pssrUpscale.cpp
+@@ -0,0 +1,283 @@
++#include "graphics/host_gpu/renderer/pssrUpscale.h"
++
++#include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/renderer/fsr4.h"
++#include "graphics/host_gpu/vulkanCommon.h"
++#include "graphics/shader/shaderBindings.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string_view>
++#include <vulkan/vulkan_format_traits.hpp>
++
++#if !defined(_WIN32)
++#define __declspec(x)
++#endif
++#include "ffx_api.h"
++#include "ffx_upscale.h"
++#include "vk/ffx_api_vk.h"
++
++namespace Libs::Graphics::PssrUpscale {
++
++namespace {
++
++struct Api {
++	PfnFfxCreateContext  create   = nullptr;
++	PfnFfxDestroyContext destroy  = nullptr;
++	PfnFfxDispatch       dispatch = nullptr;
++	PfnFfxQuery          query    = nullptr;
++	bool                 tried    = false;
++	bool                 ready    = false;
++};
++
++Api& GetApi() {
++	static Api api;
++	if (!api.tried) {
++		api.tried = true;
++		const char* choice = std::getenv("ASTROHYBRID_PSSR_UPSCALER");
++		if (choice != nullptr && std::strcmp(choice, "linear") == 0) {
++			std::printf("PSSR: linear scaling (ASTROHYBRID_PSSR_UPSCALER=linear)\n");
++		} else if (Fsr4::ProviderApi provider; Fsr4::LoadProviderApi(&provider)) {
++			api.create   = reinterpret_cast<PfnFfxCreateContext>(provider.create);
++			api.destroy  = reinterpret_cast<PfnFfxDestroyContext>(provider.destroy);
++			api.dispatch = reinterpret_cast<PfnFfxDispatch>(provider.dispatch);
++			api.query    = reinterpret_cast<PfnFfxQuery>(provider.query);
++			api.ready    = api.create != nullptr && api.destroy != nullptr && api.dispatch != nullptr;
++		}
++		std::printf("PSSR: temporal upscaler %s\n",
++		            api.ready ? (Fsr4::Selected() == Fsr4::Provider::Fsr4 ? "FidelityFX FSR 4 (ASTROHYBRID_FSR=fsr4)"
++		                                                                  : "FidelityFX FSR 3.1 (ASTROHYBRID_FSR=fsr3)")
++		              : "none: PSSR scales linearly (set ASTROHYBRID_FSR=fsr3 or fsr4)");
++		std::fflush(stdout);
++	}
++	return api;
++}
++
++// ASTROHYBRID_PSSR_MV=plain: never ask FidelityFX to cancel jitter in the motion vectors.
++bool JitterCancellationAllowed() {
++	static const bool allowed = [] {
++		const char* value = std::getenv("ASTROHYBRID_PSSR_MV");
++		return value == nullptr || std::strcmp(value, "plain") != 0;
++	}();
++	return allowed;
++}
++
++// Images stay in GENERAL, FidelityFX's unordered access state.
++FfxApiResource Describe(const Resource* resource) {
++	if (resource == nullptr || resource->image == VK_NULL_HANDLE) {
++		return {};
++	}
++	FfxApiResourceDescription description {};
++	description.type     = FFX_API_RESOURCE_TYPE_TEXTURE2D;
++	description.format   = ffxApiGetSurfaceFormatVK(resource->format);
++	description.width    = resource->width;
++	description.height   = resource->height;
++	description.depth    = 1;
++	description.mipCount = 1;
++	description.usage    = resource->read_write ? FFX_API_RESOURCE_USAGE_UAV : 0;
++	if (ffxApiIsDepthFormat(resource->format)) {
++		description.usage |= FFX_API_RESOURCE_USAGE_DEPTHTARGET;
++	}
++	if (ffxApiIsStencilFormat(resource->format)) {
++		description.usage |= FFX_API_RESOURCE_USAGE_STENCILTARGET;
++	}
++	return ffxApiGetResourceVK(resource->image, description, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
++}
++
++bool JitteredOffset(const Pssr::Request& request) {
++	return request.motion_offset[0] != 0.0f || request.motion_offset[1] != 0.0f;
++}
++
++} // namespace
++
++class Context {
++public:
++	ffxContext ffx = nullptr;
++	Creation   creation;
++	float      previous_jitter[2] = {0.0f, 0.0f};
++	bool       has_previous       = false;
++	uint32_t   offset_mismatches  = 0;
++	std::chrono::steady_clock::time_point last_dispatch {};
++};
++
++bool Enabled() {
++	return GetApi().ready;
++}
++
++bool Accepts(const Pssr::Request& request) {
++	// A zeroed descriptor is an absent input (pssr.h).
++	const auto present = [](const uint32_t (&words)[8]) {
++		ShaderTextureResource descriptor {};
++		std::copy_n(words, 8, descriptor.fields);
++		return !descriptor.IsNull();
++	};
++	return (request.flags & Pssr::kSpatialOnly) == 0 && present(request.depth) && present(request.motion);
++}
++
++// FidelityFX views images from their origin, in the formats it knows, sampled as floats.
++bool Reads(const Pssr::Request& request, const Inputs& inputs) {
++	const auto known = [](const Resource* resource) {
++		if (resource == nullptr) {
++			return true;
++		}
++		const std::string_view numeric = vk::componentNumericFormat(static_cast<vk::Format>(resource->format), 0);
++		return ffxApiGetSurfaceFormatVK(resource->format) != FFX_API_SURFACE_FORMAT_UNKNOWN && numeric != "UINT" &&
++		       numeric != "SINT";
++	};
++	return request.x == 0 && request.y == 0 && known(&inputs.color) && known(&inputs.depth) &&
++	       known(&inputs.motion) && known(inputs.exposure) && known(&inputs.output);
++}
++
++Creation Choose(const Pssr::Request& request, const Inputs& inputs) {
++	Creation creation;
++	creation.output_width  = inputs.output.width;
++	creation.output_height = inputs.output.height;
++	creation.flags         = request.flags & (Pssr::kReverseDepth | Pssr::kAutoExposure);
++	creation.max_width     = std::min(inputs.color.width, inputs.output.width);
++	creation.max_height    = std::min(inputs.color.height, inputs.output.height);
++	creation.jittered      = JitteredOffset(request) && JitterCancellationAllowed();
++	return creation;
++}
++
++bool Takes(const Creation& creation, const Pssr::Request& request, const Inputs& inputs) {
++	return creation.output_width == inputs.output.width && creation.output_height == inputs.output.height &&
++	       creation.flags == (request.flags & (Pssr::kReverseDepth | Pssr::kAutoExposure)) &&
++	       creation.jittered == (JitteredOffset(request) && JitterCancellationAllowed()) &&
++	       request.width >= 1 && request.width <= creation.max_width && request.height >= 1 &&
++	       request.height <= creation.max_height;
++}
++
++Context* Create(const GraphicContext& graphics, const Creation& creation) {
++	auto& api = GetApi();
++	if (!api.ready) {
++		return nullptr;
++	}
++	ffxCreateBackendVKDesc backend {};
++	backend.header.type                    = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
++	backend.deviceContext.vkDevice         = static_cast<VkDevice>(graphics.device);
++	backend.deviceContext.vkPhysicalDevice = static_cast<VkPhysicalDevice>(graphics.physical_device);
++	backend.deviceContext.vkDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
++
++	ffxCreateContextDescUpscaleVersion version {};
++	version.header.type  = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
++	version.header.pNext = &backend.header;
++	version.version      = FFX_UPSCALER_VERSION;
++
++	ffxCreateContextDescUpscale desc {};
++	desc.header.type  = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
++	desc.header.pNext = &version.header;
++	desc.flags        = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
++	if ((creation.flags & Pssr::kReverseDepth) != 0) {
++		desc.flags |= FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
++	}
++	if ((creation.flags & Pssr::kAutoExposure) != 0) {
++		desc.flags |= FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
++	}
++	// The motion vectors were rendered between jittered positions: FidelityFX adds this frame's
++	// jitter minus the previous frame's to them, which is exactly the motion offset the game
++	// passes (verified on Astro Bot: offset == jitter - previous jitter every frame).
++	if (creation.jittered) {
++		desc.flags |= FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
++	}
++	desc.maxRenderSize  = {creation.max_width, creation.max_height};
++	desc.maxUpscaleSize = {creation.output_width, creation.output_height};
++
++	ffxContext ffx    = nullptr;
++	const auto result = api.create(&ffx, &desc.header, nullptr);
++	if (result != FFX_API_RETURN_OK || ffx == nullptr) {
++		std::printf("PSSR: FidelityFX refused a %ux%u -> %ux%u context (%u)\n", creation.max_width,
++		            creation.max_height, creation.output_width, creation.output_height,
++		            static_cast<unsigned>(result));
++		std::fflush(stdout);
++		return nullptr;
++	}
++	std::printf("PSSR: FidelityFX context for up to %ux%u -> %ux%u%s%s%s\n", creation.max_width,
++	            creation.max_height, creation.output_width, creation.output_height,
++	            creation.jittered ? ", jittered motion vectors" : "",
++	            (creation.flags & Pssr::kReverseDepth) != 0 ? ", reverse depth" : "",
++	            (creation.flags & Pssr::kAutoExposure) != 0 ? ", auto exposure" : "");
++	std::fflush(stdout);
++	auto* context     = new Context;
++	context->ffx      = ffx;
++	context->creation = creation;
++	return context;
++}
++
++void Release(Context* context) {
++	if (context == nullptr) {
++		return;
++	}
++	auto& api = GetApi();
++	if (api.destroy != nullptr && context->ffx != nullptr) {
++		api.destroy(&context->ffx, nullptr);
++	}
++	delete context;
++}
++
++bool Dispatch(Context* context, VkCommandBuffer command, const Pssr::Request& request, const Inputs& inputs,
++              bool reset) {
++	auto& api = GetApi();
++	if (context == nullptr || !api.ready) {
++		return false;
++	}
++	// The offset must be the jitter difference for FidelityFX's jitter cancellation to equal it.
++	if (context->creation.jittered && context->has_previous && !reset) {
++		const float dx = request.jitter[0] - context->previous_jitter[0];
++		const float dy = request.jitter[1] - context->previous_jitter[1];
++		if (std::abs(request.motion_offset[0] - dx) > 1e-3f || std::abs(request.motion_offset[1] - dy) > 1e-3f) {
++			if (context->offset_mismatches++ < 4) {
++				std::printf("PSSR: motion offset (%g, %g) is not the jitter difference (%g, %g)\n",
++				            request.motion_offset[0], request.motion_offset[1], dx, dy);
++				std::fflush(stdout);
++			}
++		}
++	}
++	context->previous_jitter[0] = request.jitter[0];
++	context->previous_jitter[1] = request.jitter[1];
++	context->has_previous       = true;
++
++	const auto now   = std::chrono::steady_clock::now();
++	float frame_time = 1000.0f / 60.0f;
++	if (context->last_dispatch.time_since_epoch().count() != 0) {
++		frame_time = std::clamp(std::chrono::duration<float, std::milli>(now - context->last_dispatch).count(), 1.0f,
++		                        100.0f);
++	}
++	context->last_dispatch = now;
++
++	ffxDispatchDescUpscale desc {};
++	desc.header.type       = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
++	desc.commandList       = command;
++	desc.color             = Describe(&inputs.color);
++	desc.depth             = Describe(&inputs.depth);
++	desc.motionVectors     = Describe(&inputs.motion);
++	desc.exposure          = Describe(inputs.exposure);
++	desc.output            = Describe(&inputs.output);
++	desc.jitterOffset      = {request.jitter[0], request.jitter[1]};
++	desc.motionVectorScale = {request.motion_scale[0], request.motion_scale[1]};
++	desc.renderSize        = {request.width, request.height};
++	desc.upscaleSize       = {inputs.output.width, inputs.output.height};
++	desc.frameTimeDelta    = frame_time;
++	desc.preExposure       = request.pre_exposure > 0.0f ? request.pre_exposure : 1.0f;
++	desc.reset             = reset;
++	// PSSR has no camera; these pass FidelityFX's checks (as upstream).
++	desc.cameraNear              = 0.1f;
++	desc.cameraFar               = 1000.0f;
++	desc.cameraFovAngleVertical  = 1.0f;
++	desc.viewSpaceToMetersFactor = 1.0f;
++	const auto result            = api.dispatch(&context->ffx, &desc.header);
++	if (result != FFX_API_RETURN_OK) {
++		static uint32_t logged = 0;
++		if (logged++ < 8) {
++			std::printf("PSSR: FidelityFX dispatch failed (%u)\n", static_cast<unsigned>(result));
++			std::fflush(stdout);
++		}
++		return false;
++	}
++	return true;
++}
++
++} // namespace Libs::Graphics::PssrUpscale
+diff --git a/src/graphics/host_gpu/renderer/pssrUpscale.h b/src/graphics/host_gpu/renderer/pssrUpscale.h
+new file mode 100644
+index 00000000..3e37deb6
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/pssrUpscale.h
+@@ -0,0 +1,71 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PSSRUPSCALE_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PSSRUPSCALE_H_
++
++#include "graphics/guest_gpu/pssr.h"
++
++#include <cstdint>
++#include <vulkan/vulkan_core.h>
++
++namespace Libs::Graphics {
++struct GraphicContext;
++} // namespace Libs::Graphics
++
++// PS5 Pro PSSR's temporal upscale (renderPssr.cpp) through AMD FidelityFX: the provider the
++// game's own upscale hook loads (fsr4.h, ASTROHYBRID_FSR=fsr3|fsr4), so with fsr4 and
++// ffx-vk-linux it is FSR 4.1.2 (the INT8 model on RDNA2/3). Ported from upstream KytyPS5
++// (upscaler/fsr.cpp, e35360fa), with the motion offset Astro Bot passes (pssr.h).
++//
++// ASTROHYBRID_PSSR_UPSCALER=linear keeps PSSR's bilinear scale; ASTROHYBRID_PSSR_MV=plain turns
++// FSR's jitter cancellation off for requests whose motion offset is the jitter difference.
++namespace Libs::Graphics::PssrUpscale {
++
++// An image the upscaler reads or writes, in VK_IMAGE_LAYOUT_GENERAL.
++struct Resource {
++	VkImageView             view   = VK_NULL_HANDLE;
++	VkImage                 image  = VK_NULL_HANDLE;
++	VkImageSubresourceRange range  {};
++	VkFormat                format = VK_FORMAT_UNDEFINED;
++	uint32_t                width  = 0;
++	uint32_t                height = 0;
++	bool                    read_write = false;
++};
++
++struct Inputs {
++	Resource        color;
++	Resource        depth;
++	Resource        motion;
++	const Resource* exposure = nullptr;
++	Resource        output;
++};
++
++// What a context is created for; a request whose output, flags or render size it cannot take
++// gets a new context.
++struct Creation {
++	uint32_t output_width  = 0;
++	uint32_t output_height = 0;
++	uint32_t flags         = 0; // Pssr::kReverseDepth | Pssr::kAutoExposure
++	uint32_t max_width     = 0; // largest render size
++	uint32_t max_height    = 0;
++	bool     jittered      = false; // motion vectors carry the jitter difference (motion_offset)
++};
++
++class Context;
++
++// A provider is selected and loads.
++[[nodiscard]] bool Enabled();
++// The request has depth and motion vectors and needs no spatial-only path.
++[[nodiscard]] bool Accepts(const Pssr::Request& request);
++// FidelityFX knows the formats and the request upscales from the image origin.
++[[nodiscard]] bool Reads(const Pssr::Request& request, const Inputs& inputs);
++[[nodiscard]] Creation Choose(const Pssr::Request& request, const Inputs& inputs);
++[[nodiscard]] bool Takes(const Creation& creation, const Pssr::Request& request, const Inputs& inputs);
++// Null when FidelityFX refuses the creation.
++[[nodiscard]] Context* Create(const GraphicContext& graphics, const Creation& creation);
++void Release(Context* context);
++// Records the upscale into `command`; false when FidelityFX refuses the dispatch.
++[[nodiscard]] bool Dispatch(Context* context, VkCommandBuffer command, const Pssr::Request& request,
++                            const Inputs& inputs, bool reset);
++
++} // namespace Libs::Graphics::PssrUpscale
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PSSRUPSCALE_H_
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 2ab4c86e..012a7d27 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -13,6 +13,8 @@
+ #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+ #include "graphics/host_gpu/renderer/pipeline/textureBindingMemo.h"
+ #include "graphics/host_gpu/renderer/pipeline/textureSetCache.h"
++#include "graphics/guest_gpu/pssr.h"
++#include "graphics/host_gpu/renderer/pssrUpscale.h"
+ #include "graphics/host_gpu/renderer/renderTarget.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ 
+@@ -1060,6 +1062,9 @@ public:
+ 	~RenderExecutor();
+ 	KYTY_CLASS_NO_COPY(RenderExecutor);
+ 
++	// PS5 Pro PSSR (renderPssr.cpp): one request's upscale, temporal through FidelityFX or bilinear.
++	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
++
+ 	void DispatchDirect(uint64_t submit_id, CommandBuffer& buffer, uint32_t thread_group_x,
+ 	                    uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
+ 	                    bool async_compute = false);
+@@ -1102,6 +1107,20 @@ public:
+ 	[[nodiscard]] const TextureBindingMemo& GetTextureMemo() const noexcept { return m_texture_memo; }
+ 
+ private:
++	// PSSR (renderPssr.cpp): FidelityFX contexts by PSSR context, and the bilinear pipeline.
++	struct PssrUpscalerContext {
++		uint64_t               context = 0;
++		PssrUpscale::Creation  creation;
++		PssrUpscale::Context*  feature = nullptr;
++	};
++	[[nodiscard]] bool UpscalePssr(vk::CommandBuffer command, const Pssr::Request& request,
++	                               const PssrUpscale::Inputs& inputs);
++	void               ReleasePssr();
++	std::vector<PssrUpscalerContext> m_upscaler_contexts;
++	vk::Pipeline                     m_pssr_pipeline          = nullptr;
++	vk::PipelineLayout               m_pssr_pipeline_layout   = nullptr;
++	vk::DescriptorSetLayout          m_pssr_descriptor_layout = nullptr;
++
+ 	void DrawIndex(uint64_t submit_id, CommandBuffer& buffer, const DrawIndexArgs& args);
+ 	void DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const DrawAutoArgs& args);
+ 	// Records a GPU-sourced indirect draw. Returns false, before recording anything, when the
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 36e5d374..45063adb 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -879,7 +879,9 @@ struct DrawRenderState {
+ RenderExecutor::RenderExecutor(RenderContext& context)
+     : m_context(context), m_draw_state(std::make_unique<DrawRenderState>()) {}
+ 
+-RenderExecutor::~RenderExecutor() = default;
++RenderExecutor::~RenderExecutor() {
++	ReleasePssr();
++}
+ 
+ struct DrawCallInfo {
+ 	CommandBufferDebugOp debug_op       = CommandBufferDebugOp::DrawIndex;
+diff --git a/src/graphics/host_gpu/renderer/renderPssr.cpp b/src/graphics/host_gpu/renderer/renderPssr.cpp
+new file mode 100644
+index 00000000..e3663dfe
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/renderPssr.cpp
+@@ -0,0 +1,499 @@
++// PS5 Pro PSSR (libPsml's packet, CommandProcessor::ExecPssr): the request's upscale, through
++// FidelityFX (pssrUpscale.h) when it is temporal and the inputs fit, otherwise bilinear.
++// Ported from upstream KytyPS5 (renderPssr.cpp, 651ef73a/e1292528/e35360fa) to this renderer.
++//
++// ASTROHYBRID_PSSR_PROBE=1 (diagnostic): every 120th request copies a 64x64 block of the motion
++// vectors at the image center back and prints their median times motion_scale with the
++// request's jitter and motion offset: with a still camera the median is the jittered
++// background's motion, which shows how the offset relates to the vectors.
++#include "common/assert.h"
++#include "common/threads.h"
++#include "gpu_blit_shaders/gpu_pssr_linear_spv.h"
++#include "graphics/guest_gpu/pssr.h"
++#include "graphics/host_gpu/graphicContext.h"
++#include "graphics/host_gpu/renderer/image/image.h"
++#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
++#include "graphics/host_gpu/renderer/pssrUpscale.h"
++#include "graphics/host_gpu/renderer/render.h"
++#include "graphics/host_gpu/renderer/renderContext.h"
++#include "graphics/host_gpu/vulkanCommon.h"
++#include "graphics/shader/shader.h"
++#include "graphics/shader/shaderBindings.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <optional>
++#include <vector>
++
++namespace Libs::Graphics {
++namespace {
++
++struct PssrParameters {
++	uint32_t input_size[2];
++	uint32_t output_size[2];
++	uint32_t output_channels[4];
++};
++
++// Upscalers read and write with stages and accesses of their own.
++void MemoryBarrier(vk::CommandBuffer command) {
++	vk::MemoryBarrier2 barrier {};
++	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
++	barrier.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
++	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
++	barrier.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
++	vk::DependencyInfo dependency {};
++	dependency.memoryBarrierCount = 1;
++	dependency.pMemoryBarriers    = &barrier;
++	command.pipelineBarrier2(dependency);
++}
++
++vk::Extent2D MipExtent(const ImageInfo& info, uint32_t level) {
++	return {std::max(info.extent.width >> level, 1u), std::max(info.extent.height >> level, 1u)};
++}
++
++bool ProbeEnabled() {
++	static const bool enabled = [] {
++		const char* value = std::getenv("ASTROHYBRID_PSSR_PROBE");
++		return value != nullptr && value[0] == '1';
++	}();
++	return enabled;
++}
++
++float HalfToFloat(uint16_t h) {
++	const uint32_t sign = (h >> 15u) & 1u;
++	const int32_t  exp  = (h >> 10u) & 0x1Fu;
++	const uint32_t man  = h & 0x3FFu;
++	float          v    = 0.0f;
++	if (exp == 0) {
++		v = std::ldexp(static_cast<float>(man), -24);
++	} else if (exp == 31) {
++		v = man == 0 ? INFINITY : NAN;
++	} else {
++		v = std::ldexp(static_cast<float>(man | 0x400u), exp - 25);
++	}
++	return sign != 0 ? -v : v;
++}
++
++// The motion-vector probe: one host-visible buffer, read one probe period after its copy.
++struct Probe {
++	static constexpr uint32_t SIDE = 64;
++	vk::Buffer       buffer = nullptr;
++	vk::DeviceMemory memory = nullptr;
++	void*            mapped = nullptr;
++	bool             pending = false;
++	vk::Format       format = vk::Format::eUndefined;
++	float            scale[2]  = {};
++	float            offset[2] = {};
++	float            jitter[2] = {};
++	uint64_t         requests  = 0;
++};
++
++Probe& GetProbe() {
++	static Probe probe;
++	return probe;
++}
++
++bool ProbeAllocate(GraphicContext& graphics, Probe& probe) {
++	if (probe.buffer) {
++		return true;
++	}
++	const vk::DeviceSize size = Probe::SIDE * Probe::SIDE * 16;
++	vk::BufferCreateInfo info {};
++	info.size  = size;
++	info.usage = vk::BufferUsageFlagBits::eTransferDst;
++	if (graphics.device.createBuffer(&info, nullptr, &probe.buffer) != vk::Result::eSuccess) {
++		return false;
++	}
++	const auto requirements = graphics.device.getBufferMemoryRequirements(probe.buffer);
++	const auto properties   = graphics.physical_device.getMemoryProperties();
++	const auto wanted = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
++	for (uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
++		if ((requirements.memoryTypeBits & (1u << i)) != 0 && (properties.memoryTypes[i].propertyFlags & wanted) == wanted) {
++			vk::MemoryAllocateInfo allocate {};
++			allocate.allocationSize  = requirements.size;
++			allocate.memoryTypeIndex = i;
++			if (graphics.device.allocateMemory(&allocate, nullptr, &probe.memory) == vk::Result::eSuccess) {
++				graphics.device.bindBufferMemory(probe.buffer, probe.memory, 0);
++				const auto mapped = graphics.device.mapMemory(probe.memory, 0, size);
++				probe.mapped      = mapped.result == vk::Result::eSuccess ? mapped.value : nullptr;
++				return probe.mapped != nullptr;
++			}
++		}
++	}
++	return false;
++}
++
++void ProbeReport(Probe& probe) {
++	if (!probe.pending) {
++		return;
++	}
++	probe.pending = false;
++	const bool half = probe.format == vk::Format::eR16G16B16A16Sfloat || probe.format == vk::Format::eR16G16Sfloat;
++	const uint32_t stride = probe.format == vk::Format::eR16G16B16A16Sfloat ? 8
++	                        : probe.format == vk::Format::eR16G16Sfloat     ? 4
++	                        : probe.format == vk::Format::eR32G32B32A32Sfloat ? 16
++	                        : probe.format == vk::Format::eR32G32Sfloat       ? 8
++	                                                                          : 0;
++	if (stride == 0) {
++		std::printf("PSSR probe: motion format %s is not decoded\n", vk::to_string(probe.format).c_str());
++		return;
++	}
++	std::vector<float> xs;
++	std::vector<float> ys;
++	const auto*        bytes = static_cast<const uint8_t*>(probe.mapped);
++	for (uint32_t i = 0; i < Probe::SIDE * Probe::SIDE; ++i) {
++		float x = 0.0f;
++		float y = 0.0f;
++		if (half) {
++			uint16_t h[2];
++			std::memcpy(h, bytes + i * stride, sizeof(h));
++			x = HalfToFloat(h[0]);
++			y = HalfToFloat(h[1]);
++		} else {
++			std::memcpy(&x, bytes + i * stride, sizeof(float));
++			std::memcpy(&y, bytes + i * stride + 4, sizeof(float));
++		}
++		if (std::isfinite(x) && std::isfinite(y)) {
++			xs.push_back(x * probe.scale[0]);
++			ys.push_back(y * probe.scale[1]);
++		}
++	}
++	if (xs.empty()) {
++		return;
++	}
++	std::nth_element(xs.begin(), xs.begin() + xs.size() / 2, xs.end());
++	std::nth_element(ys.begin(), ys.begin() + ys.size() / 2, ys.end());
++	std::printf("PSSR probe: median motion x scale = (%+.4f, %+.4f) px; offset = (%+.4f, %+.4f); "
++	            "jitter = (%+.4f, %+.4f)\n",
++	            xs[xs.size() / 2], ys[ys.size() / 2], probe.offset[0], probe.offset[1], probe.jitter[0],
++	            probe.jitter[1]);
++	std::fflush(stdout);
++}
++
++} // namespace
++
++void RenderExecutor::ReleasePssr() {
++	const auto device = m_context.GetGraphics().device;
++	for (auto& context: m_upscaler_contexts) {
++		PssrUpscale::Release(context.feature);
++	}
++	m_upscaler_contexts.clear();
++	if (m_pssr_pipeline) {
++		device.destroyPipeline(m_pssr_pipeline, nullptr);
++	}
++	if (m_pssr_pipeline_layout) {
++		device.destroyPipelineLayout(m_pssr_pipeline_layout, nullptr);
++	}
++	if (m_pssr_descriptor_layout) {
++		device.destroyDescriptorSetLayout(m_pssr_descriptor_layout, nullptr);
++	}
++	m_pssr_pipeline          = nullptr;
++	m_pssr_pipeline_layout   = nullptr;
++	m_pssr_descriptor_layout = nullptr;
++}
++
++bool RenderExecutor::UpscalePssr(vk::CommandBuffer command, const Pssr::Request& request,
++                                 const PssrUpscale::Inputs& inputs) {
++	const auto release = [&](PssrUpscale::Context*& feature) {
++		if (feature != nullptr) {
++			m_context.GetCommandScheduler().DeferOperation([feature]() mutable { PssrUpscale::Release(feature); });
++			feature = nullptr;
++		}
++	};
++	auto context = std::ranges::find(m_upscaler_contexts, request.context, &PssrUpscalerContext::context);
++	bool reset   = (request.flags & Pssr::kReset) != 0;
++	if (context == m_upscaler_contexts.end() || !PssrUpscale::Takes(context->creation, request, inputs)) {
++		const auto creation = PssrUpscale::Choose(request, inputs);
++		if (context != m_upscaler_contexts.end()) {
++			release(context->feature);
++		} else {
++			// A library has at most four contexts.
++			if (m_upscaler_contexts.size() == 4) {
++				release(m_upscaler_contexts.front().feature);
++				m_upscaler_contexts.erase(m_upscaler_contexts.begin());
++			}
++			context = m_upscaler_contexts.insert(m_upscaler_contexts.end(), {request.context, {}, nullptr});
++		}
++		context->creation = creation;
++		context->feature  = PssrUpscale::Create(m_context.GetGraphics(), creation);
++		reset             = true;
++	}
++	if (context->feature == nullptr) {
++		return false;
++	}
++	MemoryBarrier(command);
++	if (!PssrUpscale::Dispatch(context->feature, static_cast<VkCommandBuffer>(command), request, inputs, reset)) {
++		release(context->feature);
++		return false;
++	}
++	MemoryBarrier(command);
++	return true;
++}
++
++void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request) {
++	m_context.GetCommandScheduler().PopPendingOperations();
++	RenderLockGuard lock(m_context.GetMutex());
++	ShaderTextureResource input_descriptor {}, output_descriptor {};
++	std::copy_n(request.input, 8, input_descriptor.fields);
++	std::copy_n(request.output, 8, output_descriptor.fields);
++	const auto is_2d = [](const ShaderTextureResource& descriptor) {
++		return !descriptor.IsNull() &&
++		       (descriptor.Type() == Prospero::ImageType::kColor2D ||
++		        descriptor.Type() == Prospero::ImageType::kColor2DArray) &&
++		       descriptor.TileMode() != Prospero::TileMode::kDepth;
++	};
++	EXIT_IF(!is_2d(input_descriptor) || !is_2d(output_descriptor) ||
++	        !Pssr::IsColorFormat(input_descriptor.Format()) ||
++	        output_descriptor.Format() != Prospero::BufferFormat::k11_11_10Float ||
++	        output_descriptor.TileMode() != Prospero::TileMode::kStandard256B ||
++	        output_descriptor.BaseLevel() != 0 || output_descriptor.LastLevel() != 0 ||
++	        output_descriptor.MaxMip() != 0 || output_descriptor.BaseArray5() != 0 ||
++	        output_descriptor.Depth() != 0 || request.width == 0 || request.height == 0);
++	const auto input_width  = std::max(1u, (input_descriptor.Width5() + 1u) >> input_descriptor.BaseLevel());
++	const auto input_height = std::max(1u, (input_descriptor.Height5() + 1u) >> input_descriptor.BaseLevel());
++	EXIT_IF(request.width > input_width || request.height > input_height);
++	PssrParameters parameters {{request.width, request.height},
++	                           {output_descriptor.Width5() + 1u, output_descriptor.Height5() + 1u},
++	                           {4, 4, 4, 4}};
++	for (uint32_t component = 0; component < 3; ++component) {
++		for (uint32_t source = 0; source < 4; ++source) {
++			if (GetDstSel(output_descriptor.DstSelXYZW(), source) == 4u + component) {
++				parameters.output_channels[component] = source;
++				break;
++			}
++		}
++	}
++	const auto resolve = [&](const uint32_t* words, bool output) {
++		ShaderRecompiler::IR::ImageResource resource {};
++		resource.resource_class = output ? ShaderRecompiler::IR::ImageResourceClass::Storage
++		                                 : ShaderRecompiler::IR::ImageResourceClass::Sampled;
++		resource.numeric_class = Prospero::TextureNumericClass::Float;
++		resource.dimension     = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
++		resource.read          = !output;
++		resource.written       = output;
++		ShaderRecompiler::IR::DescriptorValue value {};
++		std::copy_n(words, 8, value.dwords.begin());
++		value.dword_count = 8;
++		auto binding                       = ResolveTexture(resource, value);
++		binding.desc.view_info.level_count = 1;
++		binding.desc.view_info.min_lod     = 0;
++		return binding;
++	};
++	auto& cache  = m_context.GetTextureCache();
++	auto  input  = resolve(request.input, false);
++	BindImage(input.image_id, false);
++	auto output = resolve(request.output, true);
++	BindImage(output.image_id, true);
++	EXIT_IF(input.desc.info.data.address < output.desc.info.data.End() &&
++	        output.desc.info.data.address < input.desc.info.data.End());
++	// Depth, motion vectors and exposure for FidelityFX, which writes the output unswizzled.
++	const std::array<const uint32_t*, 3>         upscale_words {request.depth, request.motion, request.exposure};
++	std::array<std::optional<TextureBinding>, 3> upscale_bindings;
++	const bool upscaler = PssrUpscale::Enabled() && PssrUpscale::Accepts(request) &&
++	                      parameters.output_channels[0] == 0 && parameters.output_channels[1] == 1 &&
++	                      parameters.output_channels[2] == 2;
++	if (upscaler || (ProbeEnabled() && PssrUpscale::Accepts(request))) {
++		for (size_t i = 0; i < upscale_words.size(); ++i) {
++			ShaderTextureResource descriptor {};
++			std::copy_n(upscale_words[i], 8, descriptor.fields);
++			if (descriptor.IsNull()) {
++				continue;
++			}
++			// The exposure is optional (FidelityFX takes 1 without it): only a plain one-level 2D
++			// color image is passed. Astro Bot's is a 1x1 RGBA32F texture.
++			if (i == 2) {
++				static bool described = false;
++				if (!described) {
++					described = true;
++					std::printf("PSSR: exposure descriptor type=%u %ux%u format=%u levels=%u..%u dst_sel=0x%x tile=%u\n",
++					            static_cast<unsigned>(descriptor.Type()), descriptor.Width5() + 1u,
++					            descriptor.Height5() + 1u, static_cast<unsigned>(descriptor.Format()),
++					            descriptor.BaseLevel(), descriptor.LastLevel(), descriptor.DstSelXYZW(),
++					            static_cast<unsigned>(descriptor.TileMode()));
++					std::fflush(stdout);
++				}
++				if (!is_2d(descriptor) || descriptor.BaseLevel() != 0 || descriptor.LastLevel() != 0 ||
++				    std::getenv("ASTROHYBRID_PSSR_EXPOSURE") == nullptr) {
++					continue;
++				}
++			}
++			upscale_bindings[i] = resolve(upscale_words[i], false);
++			BindImage(upscale_bindings[i]->image_id, false);
++		}
++	}
++	const auto acquire = [&](TextureBinding& binding, const uint32_t* words, bool storage) {
++		auto& previous = cache.GetImage(binding.image_id);
++		if (!previous.registered || previous.binding.needs_rebind) {
++			previous.binding = {};
++			binding          = resolve(words, storage);
++			BindImage(binding.image_id, storage);
++		}
++		binding.image_view = cache.FindTexture(binding.image_id, binding.desc);
++	};
++	for (size_t i = 0; i < upscale_words.size(); ++i) {
++		if (upscale_bindings[i]) {
++			acquire(*upscale_bindings[i], upscale_words[i], false);
++		}
++	}
++	acquire(input, request.input, false);
++	acquire(output, request.output, true);
++	auto&       source           = cache.GetImage(input.image_id);
++	auto&       destination      = cache.GetImage(output.image_id);
++	const auto& source_view      = input.desc.view_info;
++	const auto& destination_view = output.desc.view_info;
++	EXIT_IF(source.info.IsDepth() || destination.info.IsDepth() || source.backing.samples != 1 ||
++	        destination.backing.samples != 1 ||
++	        (input.image_id == output.image_id && source_view.base_level == destination_view.base_level &&
++	         source_view.base_layer == destination_view.base_layer));
++
++	buffer.EndRendering();
++	const auto command = buffer.Handle();
++	const auto range   = [](const ImageViewInfo& view) {
++		return ImageSubresourceRange {view.base_level, 1, view.base_layer, 1};
++	};
++
++	// ASTROHYBRID_PSSR_PROBE: the motion vectors' center block, read one probe period later.
++	if (ProbeEnabled() && upscale_bindings[1]) {
++		auto& probe = GetProbe();
++		if ((probe.requests++ % 120) == 60) {
++			ProbeReport(probe);
++			auto&       motion = cache.GetImage(upscale_bindings[1]->image_id);
++			const auto& view   = upscale_bindings[1]->desc.view_info;
++			const auto  extent = MipExtent(upscale_bindings[1]->desc.info, view.base_level);
++			if (extent.width >= Probe::SIDE && extent.height >= Probe::SIDE &&
++			    ProbeAllocate(m_context.GetGraphics(), probe)) {
++				motion.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eTransferRead, range(view), command);
++				vk::BufferImageCopy region {};
++				region.imageSubresource = {vk::ImageAspectFlagBits::eColor, view.base_level, view.base_layer, 1};
++				region.imageOffset      = vk::Offset3D {static_cast<int32_t>(request.width / 2 - Probe::SIDE / 2),
++				                                        static_cast<int32_t>(request.height / 2 - Probe::SIDE / 2), 0};
++				region.imageExtent      = vk::Extent3D {Probe::SIDE, Probe::SIDE, 1};
++				command.copyImageToBuffer(motion.backing.image, vk::ImageLayout::eGeneral, probe.buffer, 1, &region);
++				probe.format    = motion.backing.format;
++				probe.scale[0]  = request.motion_scale[0];
++				probe.scale[1]  = request.motion_scale[1];
++				probe.offset[0] = request.motion_offset[0];
++				probe.offset[1] = request.motion_offset[1];
++				probe.jitter[0] = request.jitter[0];
++				probe.jitter[1] = request.jitter[1];
++				probe.pending   = true;
++			}
++		}
++	}
++
++	source.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, range(source_view), command);
++	destination.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite, range(destination_view),
++	                    command);
++	if (upscaler && upscale_bindings[0] && upscale_bindings[1]) {
++		// Whether a binding is a whole one-level, one-layer image, unswizzled in its channels.
++		const auto raw = [&](const TextureBinding& binding, uint32_t channels) {
++			const auto&      image  = cache.GetImage(binding.image_id);
++			const auto&      view   = binding.desc.view_info;
++			const auto       extent = MipExtent(binding.desc.info, view.base_level);
++			const std::array swizzles {view.mapping.r, view.mapping.g, view.mapping.b};
++			for (uint32_t i = 0; i < channels; ++i) {
++				if (swizzles[i] != vk::ComponentSwizzle::eIdentity &&
++				    swizzles[i] != static_cast<vk::ComponentSwizzle>(VK_COMPONENT_SWIZZLE_R + i)) {
++					return false;
++				}
++			}
++			return view.base_level == 0 && view.base_layer == 0 && image.backing.layers == 1 &&
++			       image.backing.mip_levels == 1 && image.backing.samples == 1 &&
++			       image.backing.extent.width == extent.width && image.backing.extent.height == extent.height;
++		};
++		const auto resource = [&](const TextureBinding& binding, bool write) {
++			const auto& image  = cache.GetImage(binding.image_id);
++			const auto& view   = binding.desc.view_info;
++			const auto  extent = MipExtent(binding.desc.info, view.base_level);
++			// Upscalers take a depth image in its backing format and depth aspect.
++			const bool  depth  = image.info.IsDepth();
++			const auto  aspect = depth ? vk::ImageAspectFlags(vk::ImageAspectFlagBits::eDepth) : view.aspect;
++			PssrUpscale::Resource out {};
++			out.view       = static_cast<VkImageView>(binding.image_view);
++			out.image      = static_cast<VkImage>(image.backing.image);
++			out.range      = {static_cast<VkImageAspectFlags>(aspect), view.base_level, 1, view.base_layer, 1};
++			out.format     = static_cast<VkFormat>(depth ? image.backing.format : view.format);
++			out.width      = extent.width;
++			out.height     = extent.height;
++			out.read_write = write;
++			return out;
++		};
++		for (const auto& binding: upscale_bindings) {
++			if (binding) {
++				cache.GetImage(binding->image_id)
++				    .Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, range(binding->desc.view_info),
++				             command);
++			}
++		}
++		auto exposure = upscale_bindings[2] ? resource(*upscale_bindings[2], false) : PssrUpscale::Resource {};
++		PssrUpscale::Inputs inputs {resource(input, false), resource(*upscale_bindings[0], false),
++		                            resource(*upscale_bindings[1], false), upscale_bindings[2] ? &exposure : nullptr,
++		                            resource(output, true)};
++		const bool readable = PssrUpscale::Reads(request, inputs) && raw(input, 3) && raw(*upscale_bindings[0], 1) &&
++		                      raw(*upscale_bindings[1], 2) && (!upscale_bindings[2] || raw(*upscale_bindings[2], 1)) &&
++		                      raw(output, 3);
++		static uint32_t unreadable_logged = 0;
++		if (!readable && unreadable_logged++ < 4) {
++			std::printf("PSSR: the inputs do not fit FidelityFX (formats, swizzles or sub-images); scaling linearly\n");
++			std::fflush(stdout);
++		}
++		if (readable && UpscalePssr(command, request, inputs)) {
++			buffer.ForgetBoundState();
++			ResetBindings();
++			return;
++		}
++	}
++	auto& graphics = m_context.GetGraphics();
++	if (m_pssr_pipeline == nullptr) {
++		const std::array bindings {
++		    vk::DescriptorSetLayoutBinding {0, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
++		    vk::DescriptorSetLayoutBinding {1, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute}};
++		vk::DescriptorSetLayoutCreateInfo descriptor_info {};
++		descriptor_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
++		descriptor_info.bindingCount = bindings.size();
++		descriptor_info.pBindings    = bindings.data();
++		RequireVulkanSuccess(graphics.device.createDescriptorSetLayout(&descriptor_info, nullptr, &m_pssr_descriptor_layout),
++		                     "create PSSR descriptor layout");
++		const vk::PushConstantRange  push {vk::ShaderStageFlagBits::eCompute, 0, sizeof(PssrParameters)};
++		vk::PipelineLayoutCreateInfo layout_info {};
++		layout_info.setLayoutCount         = 1;
++		layout_info.pSetLayouts            = &m_pssr_descriptor_layout;
++		layout_info.pushConstantRangeCount = 1;
++		layout_info.pPushConstantRanges    = &push;
++		RequireVulkanSuccess(graphics.device.createPipelineLayout(&layout_info, nullptr, &m_pssr_pipeline_layout),
++		                     "create PSSR pipeline layout");
++		const auto                    module = CompileSPV(GPU_PSSR_LINEAR_SPV, graphics.device);
++		vk::ComputePipelineCreateInfo create {};
++		create.stage.stage  = vk::ShaderStageFlagBits::eCompute;
++		create.stage.module = module;
++		create.stage.pName  = "main";
++		create.layout       = m_pssr_pipeline_layout;
++		const auto result   = graphics.device.createComputePipelines(nullptr, 1, &create, nullptr, &m_pssr_pipeline);
++		graphics.device.destroyShaderModule(module, nullptr);
++		RequireVulkanSuccess(result, "create PSSR pipeline");
++	}
++	const std::array images {vk::DescriptorImageInfo {nullptr, input.image_view, vk::ImageLayout::eGeneral},
++	                         vk::DescriptorImageInfo {nullptr, output.image_view, vk::ImageLayout::eGeneral}};
++	std::array<vk::WriteDescriptorSet, 2> writes {};
++	for (uint32_t i = 0; i < writes.size(); ++i) {
++		writes[i].dstBinding      = i;
++		writes[i].descriptorCount = 1;
++		writes[i].descriptorType  = i == 0 ? vk::DescriptorType::eSampledImage : vk::DescriptorType::eStorageImage;
++		writes[i].pImageInfo      = &images[i];
++	}
++	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pssr_pipeline_layout, 0, writes.size(),
++	                             writes.data());
++	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pssr_pipeline);
++	command.pushConstants(m_pssr_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(parameters),
++	                      &parameters);
++	command.dispatch((parameters.output_size[0] + 7) / 8, (parameters.output_size[1] + 7) / 8, 1);
++	buffer.ForgetBoundState();
++	ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
++	ResetBindings();
++}
++
++} // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/shaders/gpu_pssr_linear.comp b/src/graphics/host_gpu/shaders/gpu_pssr_linear.comp
+new file mode 100644
+index 00000000..dfd7d6d9
+--- /dev/null
++++ b/src/graphics/host_gpu/shaders/gpu_pssr_linear.comp
+@@ -0,0 +1,33 @@
++#version 450 core
++#extension GL_EXT_samplerless_texture_functions : require
++
++layout(local_size_x = 8, local_size_y = 8) in;
++layout(binding = 0) uniform texture2D source;
++layout(binding = 1) writeonly uniform image2D destination;
++layout(push_constant) uniform Parameters {
++	uvec2 input_size;
++	uvec2 output_size;
++	uvec4 output_channels;
++} parameters;
++
++vec4 fetch_color(ivec2 coordinate) {
++	return texelFetch(source, clamp(coordinate, ivec2(0), ivec2(parameters.input_size) - 1), 0);
++}
++
++void main() {
++	uvec2 output_coordinate = gl_GlobalInvocationID.xy;
++	if (any(greaterThanEqual(output_coordinate, parameters.output_size))) return;
++	vec2 input_coordinate = (vec2(output_coordinate) + 0.5) *
++	                        vec2(parameters.input_size) / vec2(parameters.output_size) - 0.5;
++	ivec2 lower = ivec2(floor(input_coordinate));
++	vec2 weight = fract(input_coordinate);
++	vec4 color = mix(mix(fetch_color(lower), fetch_color(lower + ivec2(1, 0)), weight.x),
++	                 mix(fetch_color(lower + ivec2(0, 1)), fetch_color(lower + ivec2(1, 1)), weight.x),
++	                 weight.y);
++	vec4 stored = vec4(0.0);
++	for (uint channel = 0; channel < 3; ++channel) {
++		uint selected = parameters.output_channels[channel];
++		if (selected < 4) stored[channel] = color[selected];
++	}
++	imageStore(destination, ivec2(output_coordinate), stored);
++}
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index 1721fec9..c2f87a13 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -1499,17 +1499,46 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 	vk::PhysicalDeviceCooperativeMatrixFeaturesKHR fsr4_cooperative {};
+ 	vk::PhysicalDeviceShaderFloat8FeaturesEXT      fsr4_float8 {};
+ 	bool                                           fsr4_features = false;
+-	if (Fsr4::Requested() &&
+-	    HasExtension(device_extensions, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) &&
+-	    HasExtension(device_extensions, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) {
+-		vk::PhysicalDeviceFeatures2 query {};
+-		query.pNext        = &fsr4_float8;
+-		fsr4_float8.pNext  = &fsr4_cooperative;
++	bool                                           fsr4_float8_enabled = false;
++	if (Fsr4::Selected() == Fsr4::Provider::Fsr4 &&
++	    HasExtension(device_extensions, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
++		const bool                         float8_ext = HasExtension(device_extensions, VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
++		vk::PhysicalDeviceVulkan11Features q11 {};
++		vk::PhysicalDeviceVulkan12Features q12 {};
++		vk::PhysicalDeviceVulkan13Features q13 {};
++		vk::PhysicalDeviceFeatures2        query {};
++		query.pNext            = &q11;
++		q11.pNext              = &q12;
++		q12.pNext              = &q13;
++		q13.pNext              = &fsr4_cooperative;
++		fsr4_cooperative.pNext = float8_ext ? static_cast<void*>(&fsr4_float8) : nullptr;
+ 		physical_device.getFeatures2(&query);
+-		fsr4_features = fsr4_cooperative.cooperativeMatrix == VK_TRUE &&
+-		                fsr4_float8.shaderFloat8 == VK_TRUE;
++		fsr4_cooperative.pNext = nullptr;
++		fsr4_float8.pNext      = nullptr;
++		fsr4_features          = fsr4_cooperative.cooperativeMatrix == VK_TRUE;
++		fsr4_float8_enabled    = float8_ext && fsr4_float8.shaderFloat8 == VK_TRUE;
++		// AMD's FSR 4 shaders: 8/16-bit arithmetic and storage, integer dot products, full
++		// subgroups and storage images without a format (ffx-vk-linux rewrites every image).
++		features11.storageBuffer16BitAccess           = q11.storageBuffer16BitAccess;
++		features11.uniformAndStorageBuffer16BitAccess = q11.uniformAndStorageBuffer16BitAccess;
++		features12.shaderInt8                         = q12.shaderInt8;
++		features12.shaderFloat16                      = q12.shaderFloat16;
++		features12.uniformAndStorageBuffer8BitAccess  = q12.uniformAndStorageBuffer8BitAccess;
++		features12.shaderSubgroupExtendedTypes        = q12.shaderSubgroupExtendedTypes;
++		features12.vulkanMemoryModel                  = q12.vulkanMemoryModel;
++		features12.vulkanMemoryModelDeviceScope       = q12.vulkanMemoryModelDeviceScope;
++		features13.shaderIntegerDotProduct            = q13.shaderIntegerDotProduct;
++		features13.computeFullSubgroups               = q13.computeFullSubgroups;
++		features13.subgroupSizeControl                = q13.subgroupSizeControl;
++		device_features.shaderStorageImageReadWithoutFormat  = query.features.shaderStorageImageReadWithoutFormat;
++		device_features.shaderStorageImageWriteWithoutFormat = query.features.shaderStorageImageWriteWithoutFormat;
++		device_features.shaderInt16                          = query.features.shaderInt16;
++		std::printf("FSR4: cooperative matrix %s, float8 %s (%s model), int8 %s, integer dot product %s\n",
++		            fsr4_features ? "yes" : "no", fsr4_float8_enabled ? "yes" : "no",
++		            fsr4_float8_enabled ? "FP8" : "INT8", q12.shaderInt8 ? "yes" : "no",
++		            q13.shaderIntegerDotProduct ? "yes" : "no");
+ 		if (!fsr4_features) {
+-			std::printf("FSR4: cooperative matrix or float8 is unavailable; FSR4 stays off\n");
++			std::printf("FSR4: cooperative matrix is unavailable; FSR4 stays off\n");
+ 		}
+ 	}
+ 
+@@ -1641,11 +1670,14 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 		}
+ 	}
+ 	if (fsr4_features) {
+-		fsr4_float8.shaderFloat8 = VK_TRUE;
+-		fsr4_float8.pNext        = const_cast<void*>(create_info.pNext);
+ 		fsr4_cooperative.cooperativeMatrix = VK_TRUE;
+-		fsr4_cooperative.pNext             = &fsr4_float8;
++		fsr4_cooperative.pNext             = const_cast<void*>(create_info.pNext);
+ 		create_info.pNext                  = &fsr4_cooperative;
++		if (fsr4_float8_enabled) {
++			fsr4_float8.shaderFloat8 = VK_TRUE;
++			fsr4_float8.pNext        = const_cast<void*>(create_info.pNext);
++			create_info.pNext        = &fsr4_float8;
++		}
+ 	}
+ 	create_info.pQueueCreateInfos       = queue_create_infos.data();
+ 	create_info.queueCreateInfoCount    = queue_create_count;
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 54e39bb3..5932457f 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -35,6 +35,7 @@
+ #include "libs/dualSenseHaptics.h"
+ #include "libs/padData.h"
+ #include "loader/symbolDatabase.h"
++#include "loader/systemContent.h"
+ #include "loader/timer.h"
+ #include "loader/x64InstructionEmulator.h"
+ 
+@@ -62,6 +63,9 @@
+ namespace Libs {
+ void InitAgcDriver_1(Loader::SymbolDatabase* s);
+ void InitLibKernel_1_Mem(Loader::SymbolDatabase* s);
++namespace LibPsml {
++void InitPsml_1(Loader::SymbolDatabase* s);
++} // namespace LibPsml
+ namespace LibGen5 {
+ void InitVideoOut_1(Loader::SymbolDatabase* s);
+ } // namespace LibGen5
+@@ -486,10 +490,37 @@ int ApiInit(const KytyGpuHostCallbacks* host) {
+ 	g_host = {};
+ 	std::memcpy(&g_host, host, std::min<size_t>(host->struct_size, sizeof(KytyGpuHostCallbacks)));
+ 
++	// ASTROHYBRID_PRO=1: PS5 Pro (Trinity) mode for a title whose param.json supports it
++	// (ATTRIBUTE3 bit 22): sceAgcGetIsTrinityMode reports Pro and libScePsml (PSSR, bound to
++	// Kyty below) works. The host's libkernel answers sceKernelIsTrinityMode from the same switch.
++	if (const char* pro = std::getenv("ASTROHYBRID_PRO"); pro != nullptr && pro[0] == '1') {
++		bool supported = false;
++		if (std::FILE* file = std::fopen("app0/sce_sys/param.json", "rb"); file != nullptr) {
++			std::string text;
++			char        chunk[4096];
++			size_t      got = 0;
++			while ((got = std::fread(chunk, 1, sizeof(chunk), file)) != 0) {
++				text.append(chunk, got);
++			}
++			std::fclose(file);
++			if (const auto key = text.find("\"attribute3\""); key != std::string::npos) {
++				const auto colon = text.find(':', key);
++				if (colon != std::string::npos) {
++					const unsigned long long attribute3 = std::strtoull(text.c_str() + colon + 1, nullptr, 10);
++					supported = (attribute3 & (1ull << 22u)) != 0;
++				}
++			}
++		}
++		Loader::SystemContentSetTrinityMode(supported);
++		Log(0, "init: PS5 Pro mode %s (ASTROHYBRID_PRO=1, title Pro support %s)", supported ? "on" : "off",
++		    supported ? "yes" : "no");
++	}
++
+ 	Loader::SymbolDatabase symbols;
+ 	Libs::InitAgcDriver_1(&symbols);
+ 	Libs::LibGen5::InitVideoOut_1(&symbols);
+ 	Libs::InitLibKernel_1_Mem(&symbols);
++	Libs::LibPsml::InitPsml_1(&symbols);
+ 
+ 	uint32_t missing = 0;
+ 	for (uint32_t i = 0; i < g_row_count; ++i) {
+diff --git a/src/hybrid/kytyGpuNids.inc b/src/hybrid/kytyGpuNids.inc
+index dfb5ab2b..c4c5265b 100644
+--- a/src/hybrid/kytyGpuNids.inc
++++ b/src/hybrid/kytyGpuNids.inc
+@@ -100,3 +100,17 @@ KYTY_GPU_NID(97, "pO96TwzOm5E", "libkernel.prx", "KernelGetDirectMemorySize", KY
+ KYTY_GPU_NID(98, "rTXw65xmLIA", "libkernel.prx", "KernelAllocateDirectMemory", KYTY_GPU_BINDING_KYTY)
+ KYTY_GPU_NID(99, "rVjRvHJ0X6c", "libkernel.prx", "KernelVirtualQuery", KYTY_GPU_BINDING_KYTY)
+ KYTY_GPU_NID(100, "vSMAm3cxYTY", "libkernel.prx", "KernelMprotect", KYTY_GPU_BINDING_KYTY)
++// PS5 Pro PSSR (libPsml.cpp), bound only when libScePsml_debug.prx is the shim (make-run-hybrid.py).
++KYTY_GPU_NID(101, "3WVD91e12ZQ", "libScePsml_debug.prx", "PsmlInitialize", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(102, "+2KpvixvL6E", "libScePsml_debug.prx", "PsmlGetSharedRequirements", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(103, "eWoKNeB6V-k", "libScePsml_debug.prx", "PsmlCreateSharedResources", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(104, "jEevBXmagOQ", "libScePsml_debug.prx", "PsmlReleaseSharedResources", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(105, "ArakEpzsZo0", "libScePsml_debug.prx", "PsmlGetContextRequirements", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(106, "gxv3i+MTEzU", "libScePsml_debug.prx", "PsmlCreateSharedContext", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(107, "JaLBe0P3jSU", "libScePsml_debug.prx", "PsmlReleaseContext", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(108, "AHalTX9wFZY", "libScePsml_debug.prx", "PsmlGetPacketSize", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(109, "RUNLFro+qok", "libScePsml_debug.prx", "PsmlLegacyDispatch", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(110, "GHna9-DvnUk", "libScePsml_debug.prx", "PsmlGetMipmapBias", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(111, "GJY0MvuTcs8", "libScePsml_debug.prx", "PsmlValidateContext", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(112, "LXq+6mIxpCw", "libScePsml_debug.prx", "PsmlValidateContext", KYTY_GPU_BINDING_KYTY)
++KYTY_GPU_NID(113, "FSGaTQze0UY", "libScePsml_debug.prx", "PsmlValidateContext", KYTY_GPU_BINDING_KYTY)
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index 6ea7c176..12c76744 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -1,3 +1,4 @@
++#include "loader/systemContent.h"
+ #include "kernel/memory.h"
+ #include "common/prepPhases.h"
+ 
+@@ -950,7 +951,10 @@ public:
+ 
+ 	KYTY_CLASS_NO_COPY(PhysicalMemory);
+ 
+-	static constexpr uint64_t TotalSize() { return static_cast<uint64_t>(13824) * 1024 * 1024; }
++	// PS5 Pro (Trinity) mode gives titles 1216 MiB more (as upstream KytyPS5).
++	static uint64_t TotalSize() {
++		return static_cast<uint64_t>(::Loader::SystemContentIsTrinityMode() ? 13824 + 1216 : 13824) * 1024 * 1024;
++	}
+ 	static uint64_t           Size() {
+ 		EXIT_IF(g_flexible_memory_size >= TotalSize());
+ 		return TotalSize() - g_flexible_memory_size;
+diff --git a/src/libs/agc.cpp b/src/libs/agc.cpp
+index 827ef3ca..a78ceeb4 100644
+--- a/src/libs/agc.cpp
++++ b/src/libs/agc.cpp
+@@ -1,3 +1,4 @@
++#include "loader/systemContent.h"
+ #include "graphics/presentation/window/lowLatency.h"
+ #include "libs/agc.h"
+ 
+@@ -1040,8 +1041,8 @@ static bool is_native_reg_indirect_packet(const uint32_t* cmd, RegIndirectPacket
+ 	return ((cmd[0] >> 8u) & 0xffu) == reg_indirect_native_op(type);
+ }
+ 
+-static constexpr bool is_trinity_mode() {
+-	return false;
++static bool is_trinity_mode() {
++	return ::Loader::SystemContentIsTrinityMode();
+ }
+ 
+ static uint32_t reg_indirect_pm4_r(RegIndirectPacket type) {
+diff --git a/src/libs/libKernel.cpp b/src/libs/libKernel.cpp
+index a14b7f4f..d83c13ef 100644
+--- a/src/libs/libKernel.cpp
++++ b/src/libs/libKernel.cpp
+@@ -21,6 +21,7 @@
+ #include "loader/elf.h"
+ #include "loader/runtimeLinker.h"
+ #include "loader/symbolDatabase.h"
++#include "loader/systemContent.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -1335,21 +1336,13 @@ static void* KYTY_SYSV_ABI KernelGetProcParam() {
+ }
+ 
+ static int KYTY_SYSV_ABI KernelIsTrinityMode() {
+-	static std::atomic_uint32_t call_count {0};
+-
+-	auto count = call_count.fetch_add(1, std::memory_order_relaxed);
+-	if (count < 8 || (count % 1024) == 0) {
+-		PRINT_NAME();
+-		LOGF("\tcall = %u, return = 0 (base PS5 mode)\n", count + 1);
+-	}
+-
+-	return 0;
++	return Loader::SystemContentIsTrinityMode() ? 1 : 0;
+ }
+ 
+ static int KYTY_SYSV_ABI KernelGetOperationMode(int* mode, int* submode) {
+ 	PRINT_NAME();
+ 
+-	*mode    = 2; // PS5 Base
++	*mode    = Loader::SystemContentIsTrinityMode() ? 3 : 2; // PS5 Pro : PS5 Base
+ 	*submode = 0; // None
+ 	LOGF("\t mode = %d, submode = %d\n", *mode, *submode);
+ 	return OK;
+diff --git a/src/libs/libPsml.cpp b/src/libs/libPsml.cpp
+index 8f642435..a793634d 100644
+--- a/src/libs/libPsml.cpp
++++ b/src/libs/libPsml.cpp
+@@ -1,349 +1,773 @@
++#include "graphics/guest_gpu/pm4.h"
++#include "graphics/guest_gpu/pssr.h"
++#include "graphics/shader/shaderBindings.h"
+ #include "libs/errno.h"
+ #include "libs/libs.h"
+ #include "loader/symbolDatabase.h"
++#include "loader/systemContent.h"
+ 
+-#include <atomic>
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
+ #include <cstdint>
++#include <cstring>
++#include <iterator>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++#include <utility>
+ 
+-namespace Libs {
+-
+-namespace LibPsml {
++namespace Libs::LibPsml {
+ 
+ LIB_VERSION("Psml", 1, "Psml", 1, 1);
+ 
+-namespace Psml {
+-
+-constexpr int PSML_ERROR_NOT_INITIALIZED = static_cast<int>(0x8a810001u);
+-constexpr int PSML_ERROR_INVALID_OBJECT  = static_cast<int>(0x8a810005u);
+-constexpr int PSML_ERROR_INVALID_POINTER = static_cast<int>(0x8a810009u);
+-constexpr int PSML_ERROR_INVALID_VALUE   = static_cast<int>(0x8a81000du);
+-constexpr int PSML_ERROR_NULL_OBJECT     = static_cast<int>(0x8a810014u);
+-
+-constexpr uint32_t SHARED_RESOURCES_MAGIC = 0xa9c4;
+-constexpr uint32_t CONTEXT_MAGIC          = 0x9231;
+-
+-constexpr uint64_t MAIN_MEMORY_BLOCK_SIZE = 0x200000;
+-constexpr uint64_t MAIN_MEMORY_ALIGNMENT  = 0x200000;
+-constexpr uint64_t EXTRA_VA_BYTES         = 0x600000;
+-
+-struct MainMemoryRequirements {
++namespace {
++
++namespace Pm4  = Graphics::Pm4;
++namespace Pssr = Graphics::Pssr;
++
++constexpr int      NOT_INITIALIZED           = static_cast<int>(0x8a810001u);
++constexpr int      ALREADY_INITIALIZED       = static_cast<int>(0x8a810002u);
++constexpr int      TOO_MANY_CONTEXTS         = static_cast<int>(0x8a810004u);
++constexpr int      INVALID_CONTEXT           = static_cast<int>(0x8a810005u);
++constexpr int      COMMAND_BUFFER_FULL       = static_cast<int>(0x8a810006u);
++constexpr int      COMMAND_BUFFER_BAD        = static_cast<int>(0x8a810007u);
++constexpr int      INSUFFICIENT_BUFFER       = static_cast<int>(0x8a810008u);
++constexpr int      ARGUMENT_NULL             = static_cast<int>(0x8a810009u);
++constexpr int      TEXTURE_NULL              = static_cast<int>(0x8a81000au);
++constexpr int      INVALID_TEXTURE           = static_cast<int>(0x8a81000bu);
++constexpr int      INVALID_PARAMETER         = static_cast<int>(0x8a81000du);
++constexpr int      UNSUPPORTED_RENDER_SIZE   = static_cast<int>(0x8a81000eu);
++constexpr int      INVALID_OUTPUT_TEXTURE    = static_cast<int>(0x8a81000fu);
++constexpr int      NOT_TRINITY_MODE          = static_cast<int>(0x8a810012u);
++constexpr int      UNSUPPORTED_OUTPUT_SIZE   = static_cast<int>(0x8a810013u);
++constexpr int      INVALID_SHARED_RESOURCES  = static_cast<int>(0x8a810014u);
++constexpr int      TOO_MANY_SHARED_RESOURCES = static_cast<int>(0x8a810015u);
++constexpr uint64_t MEMORY_BLOCK_SIZE         = 0x200000;
++constexpr uint32_t PACKET_DWORDS             = 1 + Pssr::RequestDwords;
++
++struct MemoryRequirements {
+ 	uint64_t block_size;
+ 	uint64_t alignment;
+ 	uint64_t block_count;
+ };
+ 
+-struct MainMemoryParameters {
+-	uint32_t type;
+-	uint32_t reserved;
+-};
+-
+ struct DirectMemoryBlock {
+-	uint64_t address;
++	uint64_t offset;
+ 	uint64_t size;
+ };
+ 
+-struct SharedResourcesInitParameters {
+-	uint32_t                 type;
+-	uint32_t                 reserved;
++struct MemoryParameters {
++	uint32_t                 profile;
++	uint32_t                 flags;
+ 	const DirectMemoryBlock* blocks;
+ 	uint64_t                 block_count;
+-	uint64_t                 virtual_address_start;
+ };
+ 
+-static_assert(sizeof(MainMemoryRequirements) == 24);
+-static_assert(sizeof(DirectMemoryBlock) == 16);
++struct SharedParameters {
++	MemoryParameters memory;
++	uint64_t         virtual_address;
++};
++
++struct ContextParameters {
++	MemoryParameters memory;
++	uint16_t         width;
++	uint16_t         height;
++	uint32_t         reserved;
++	const void*      depth_copy;
++	const void*      motion_copy;
++	const char*      name;
++	void*            shared;
++};
++static_assert(offsetof(ContextParameters, width) == 0x18);
++static_assert(offsetof(ContextParameters, shared) == 0x38);
++
++struct DispatchParameters {
++	const uint32_t* output;
++	const uint32_t* color;
++	const uint32_t* motion;
++	const uint32_t* previous_depth;
++	const uint32_t* depth;
++	const uint32_t* exposure;
++	uint8_t         unused0[0x34];
++	float           pre_exposure;
++	uint8_t         unused1[0x88];
++	uint32_t        width;
++	uint32_t        height;
++	uint32_t        x;
++	uint32_t        y;
++	float           jitter[2];
++	float           motion_scale[2];
++	float           motion_offset[2];
++	float           motion_gamma;
++	uint8_t         reset;
++	uint32_t        flags;
++	const void*     vr_lookup;
++};
++static_assert(offsetof(DispatchParameters, pre_exposure) == 0x64);
++static_assert(offsetof(DispatchParameters, width) == 0xf0);
++static_assert(offsetof(DispatchParameters, vr_lookup) == 0x128);
++
++// The older layout: no render offset or VR lookup, and only two flags.
++struct LegacyDispatchParameters {
++	uint8_t  render[offsetof(DispatchParameters, x)];
++	uint8_t  motion[offsetof(DispatchParameters, flags) - offsetof(DispatchParameters, jitter)];
++	uint32_t flags;
++};
++static_assert(offsetof(LegacyDispatchParameters, flags) == 0x118);
+ 
+-static bool                 g_initialized      = false;
+-static uint32_t             g_supported_modes  = 0x3;
+-static std::atomic<int32_t> g_shared_ref_count = 0;
++constexpr uint32_t VIEW_DEPTH    = 1u << 14;
++constexpr uint32_t REVERSE_DEPTH = 1u << 15;
++constexpr uint32_t PASS_THROUGH  = 1u << 31;
+ 
+-static uint64_t BaseVaBytes(uint32_t type) {
+-	// The native implementation indexes this table before adding one 6 MiB range.
+-	switch (type) {
+-		case 0: return 0x06200000;
+-		case 1: return 0x18200000;
+-		case 2: return 0x12200000;
+-		default: return 0;
+-	}
++struct SharedResources {
++	uint32_t contexts = 0;
++};
++
++struct Context {
++	uint32_t         width;
++	uint32_t         height;
++	SharedResources* shared;
++};
++
++struct CommandSpace {
++	uint32_t* cmd;
++	uint32_t  dwords;
++};
++
++std::mutex                                                g_mutex;
++bool                                                      g_initialized = false;
++std::unique_ptr<SharedResources>                          g_shared;
++std::unordered_map<const void*, std::unique_ptr<Context>> g_contexts;
++
++uint64_t SharedBlockCount(uint32_t profile) {
++	constexpr uint64_t bytes[] = {0x06200000, 0x18200000, 0x12200000};
++	return profile < 3 ? (bytes[profile] + 0x600000) / MEMORY_BLOCK_SIZE : 0;
+ }
+ 
+-static bool IsSupportedType(uint32_t type) {
+-	switch (type) {
+-		case 0: return true;
+-		case 1: return (g_supported_modes & 0x1u) != 0;
+-		case 2: return (g_supported_modes & 0x2u) != 0;
+-		default: return false;
++int CheckContext(const void* context) {
++	if (!g_initialized) {
++		return NOT_INITIALIZED;
+ 	}
++	return g_contexts.contains(context) ? OK : INVALID_CONTEXT;
+ }
+ 
+-static uint64_t RequiredBlockCount(uint32_t type) {
+-	const auto base = BaseVaBytes(type);
+-	if (base == 0) {
+-		return 0;
++void CopyDescriptor(uint32_t (&out)[8], const uint32_t* descriptor) {
++	if (descriptor != nullptr) {
++		std::memcpy(out, descriptor, sizeof(out));
+ 	}
+-	return (base + EXTRA_VA_BYTES) / MAIN_MEMORY_BLOCK_SIZE;
+ }
+ 
+-static int CheckInitialized() {
+-	return (g_initialized ? OK : PSML_ERROR_NOT_INITIALIZED);
++// Both dispatch parameter structs name their common fields alike.
++template <typename Parameters>
++Pssr::Request MakeRequest(const void* context, const Parameters& params, uint32_t flags,
++                          float pre_exposure) {
++	Pssr::Request request {.width        = params.width,
++	                       .height       = params.height,
++	                       .context      = reinterpret_cast<uintptr_t>(context),
++	                       .x            = params.x,
++	                       .y            = params.y,
++	                       .jitter       = {params.jitter[0], params.jitter[1]},
++	                       .motion_scale = {params.motion_scale[0], params.motion_scale[1]},
++	                       .motion_offset = {params.motion_offset[0], params.motion_offset[1]},
++	                       .pre_exposure = pre_exposure};
++	CopyDescriptor(request.output, params.output);
++	CopyDescriptor(request.input, params.color);
++	CopyDescriptor(request.depth, params.depth);
++	CopyDescriptor(request.motion, params.motion);
++	CopyDescriptor(request.exposure, params.exposure);
++	if (params.reset != 0) {
++		flags |= Pssr::kReset;
++	}
++	request.flags = flags;
++	return request;
+ }
+ 
+-static void MarkSharedResources(void* resources, const SharedResourcesInitParameters& params) {
+-	auto* bytes = static_cast<uint8_t*>(resources);
+-
+-	*reinterpret_cast<uint32_t*>(bytes)                        = SHARED_RESOURCES_MAGIC;
+-	*reinterpret_cast<const DirectMemoryBlock**>(bytes + 0x08) = params.blocks;
+-	*reinterpret_cast<uint64_t*>(bytes + 0x18)                 = params.block_count;
+-	*reinterpret_cast<uint32_t*>(bytes + 0x20)                 = params.type;
+-	*reinterpret_cast<uint64_t*>(bytes + 0x28)                 = params.virtual_address_start;
++void WritePacket(const CommandSpace& space, const Pssr::Request& request) {
++	space.cmd[0] = KYTY_PM4(space.dwords, Pm4::IT_NOP, Pm4::R_PSSR);
++	std::memcpy(space.cmd + 1, &request, sizeof(request));
++	std::memset(space.cmd + PACKET_DWORDS, 0, (space.dwords - PACKET_DWORDS) * sizeof(uint32_t));
+ }
+ 
+-static bool HasKnownObjectMagic(const void* object) {
+-	if (object == nullptr) {
+-		return false;
++int KYTY_SYSV_ABI Initialize() {
++	std::lock_guard lock(g_mutex);
++	if (!Loader::SystemContentIsTrinityMode()) {
++		return NOT_TRINITY_MODE;
+ 	}
+-	const auto magic = *static_cast<const uint32_t*>(object);
+-	return magic == SHARED_RESOURCES_MAGIC || magic == CONTEXT_MAGIC;
+-}
+-
+-static int KYTY_SYSV_ABI PsmlInitialize() {
+-	PRINT_NAME();
+-
+-	g_initialized      = true;
+-	g_supported_modes  = 0x3;
+-	g_shared_ref_count = 0;
+-
++	if (g_initialized) {
++		return ALREADY_INITIALIZED;
++	}
++	g_initialized = true;
+ 	return OK;
+ }
+ 
+-static int KYTY_SYSV_ABI PsmlGetMainMemoryRequirements(MainMemoryRequirements*     out,
+-                                                       const MainMemoryParameters* params) {
+-	PRINT_NAME();
+-
+-	const auto init_error = CheckInitialized();
+-	if (init_error != OK) {
+-		return init_error;
++int KYTY_SYSV_ABI GetSharedRequirements(MemoryRequirements* out, const MemoryParameters* params) {
++	std::lock_guard lock(g_mutex);
++	if (!g_initialized) {
++		return NOT_INITIALIZED;
+ 	}
+ 	if (out == nullptr || params == nullptr) {
+-		return PSML_ERROR_INVALID_POINTER;
++		return ARGUMENT_NULL;
+ 	}
+-	if (!IsSupportedType(params->type)) {
+-		return PSML_ERROR_INVALID_VALUE;
++	const auto blocks = SharedBlockCount(params->profile);
++	if (blocks == 0) {
++		return INVALID_PARAMETER;
+ 	}
+-
+-	out->block_size  = MAIN_MEMORY_BLOCK_SIZE;
+-	out->alignment   = MAIN_MEMORY_ALIGNMENT;
+-	out->block_count = RequiredBlockCount(params->type);
+-
++	*out = {MEMORY_BLOCK_SIZE, MEMORY_BLOCK_SIZE, blocks};
+ 	return OK;
+ }
+ 
+-static int KYTY_SYSV_ABI
+-PsmlSharedResourcesInitialize(void* resources, const SharedResourcesInitParameters* params) {
+-	PRINT_NAME();
+-
+-	const auto init_error = CheckInitialized();
+-	if (init_error != OK) {
+-		return init_error;
++int KYTY_SYSV_ABI CreateSharedResources(void** out, const SharedParameters* params) {
++	std::lock_guard lock(g_mutex);
++	if (!g_initialized) {
++		return NOT_INITIALIZED;
+ 	}
+-	if (resources == nullptr || params == nullptr || params->blocks == nullptr) {
+-		return PSML_ERROR_INVALID_POINTER;
++	if (out == nullptr || params == nullptr || params->memory.blocks == nullptr) {
++		return ARGUMENT_NULL;
+ 	}
+-	if (params->reserved != 0 || !IsSupportedType(params->type) ||
+-	    params->block_count < RequiredBlockCount(params->type)) {
+-		return PSML_ERROR_INVALID_VALUE;
++	const auto required = SharedBlockCount(params->memory.profile);
++	if (required == 0 || params->memory.flags != 0) {
++		return INVALID_PARAMETER;
+ 	}
+-
+-	MarkSharedResources(resources, *params);
+-	g_shared_ref_count.fetch_add(1, std::memory_order_relaxed);
+-
++	if (params->memory.block_count < required) {
++		return INSUFFICIENT_BUFFER;
++	}
++	if (g_shared) {
++		return TOO_MANY_SHARED_RESOURCES;
++	}
++	g_shared = std::make_unique<SharedResources>();
++	*out     = g_shared.get();
+ 	return OK;
+ }
+ 
+-static int KYTY_SYSV_ABI PsmlSharedResourcesFinalize(void* resources) {
+-	PRINT_NAME();
+-
+-	const auto init_error = CheckInitialized();
+-	if (init_error != OK) {
+-		return init_error;
++int KYTY_SYSV_ABI ReleaseSharedResources(void* resources) {
++	std::lock_guard lock(g_mutex);
++	if (!g_initialized) {
++		return NOT_INITIALIZED;
+ 	}
+-	if (resources == nullptr) {
+-		return PSML_ERROR_NULL_OBJECT;
++	if (!g_shared || resources != g_shared.get()) {
++		return INVALID_SHARED_RESOURCES;
+ 	}
+-
+-	g_shared_ref_count.fetch_sub(1, std::memory_order_relaxed);
+-
++	if (g_shared->contexts != 0) {
++		return INVALID_CONTEXT;
++	}
++	g_shared.reset();
+ 	return OK;
+ }
+ 
+-static int KYTY_SYSV_ABI PsmlGetContextMemoryRequirements(MainMemoryRequirements* out,
+-                                                          uint64_t /*params*/) {
+-	PRINT_NAME();
+-
+-	const auto init_error = CheckInitialized();
+-	if (init_error != OK) {
+-		return init_error;
++int KYTY_SYSV_ABI GetContextRequirements(MemoryRequirements* out, const void* params) {
++	std::lock_guard lock(g_mutex);
++	if (!g_initialized) {
++		return NOT_INITIALIZED;
+ 	}
+-	if (out == nullptr) {
+-		return PSML_ERROR_INVALID_POINTER;
++	if (out == nullptr || params == nullptr) {
++		return ARGUMENT_NULL;
+ 	}
+-
+-	out->block_size  = MAIN_MEMORY_BLOCK_SIZE;
+-	out->alignment   = MAIN_MEMORY_ALIGNMENT;
+-	out->block_count = 1;
+-
++	*out = {MEMORY_BLOCK_SIZE, MEMORY_BLOCK_SIZE, 1};
+ 	return OK;
+ }
+ 
+-static int KYTY_SYSV_ABI PsmlContextInitialize(void* context, const void* params) {
+-	PRINT_NAME();
+-
+-	const auto init_error = CheckInitialized();
+-	if (init_error != OK) {
+-		return init_error;
++int CreateContext(void** out, const MemoryParameters* memory, uint32_t width, uint32_t height,
++                  void* shared, bool use_shared) {
++	std::lock_guard lock(g_mutex);
++	if (!g_initialized) {
++		return NOT_INITIALIZED;
+ 	}
+-	if (context == nullptr || params == nullptr) {
+-		return PSML_ERROR_INVALID_POINTER;
++	if (out == nullptr || memory == nullptr || memory->blocks == nullptr) {
++		return ARGUMENT_NULL;
+ 	}
+-
+-	auto* bytes            = static_cast<uint8_t*>(context);
+-	auto* params_bytes     = static_cast<const uint8_t*>(params);
+-	auto* shared_resources = *reinterpret_cast<void* const*>(params_bytes + 0x08);
+-	if (shared_resources == nullptr) {
+-		return PSML_ERROR_INVALID_POINTER;
++	if (memory->profile > 2) {
++		return INVALID_PARAMETER;
++	}
++	if (memory->block_count == 0) {
++		return INSUFFICIENT_BUFFER;
++	}
++	if (width == 0 || height == 0 || width > 16384 || height > 16384) {
++		return UNSUPPORTED_OUTPUT_SIZE;
+ 	}
++	if (use_shared && (!g_shared || shared != g_shared.get())) {
++		return INVALID_SHARED_RESOURCES;
++	}
++	if (g_contexts.size() == 4) {
++		return TOO_MANY_CONTEXTS;
++	}
++	auto record =
++	    std::make_unique<Context>(Context {width, height, use_shared ? g_shared.get() : nullptr});
++	auto* handle = record.get();
++	g_contexts.emplace(handle, std::move(record));
++	if (handle->shared != nullptr) {
++		++handle->shared->contexts;
++	}
++	*out = handle;
++	return OK;
++}
+ 
+-	*reinterpret_cast<uint32_t*>(bytes)        = CONTEXT_MAGIC;
+-	*reinterpret_cast<void**>(bytes + 0x360)   = shared_resources;
+-	*reinterpret_cast<uint8_t*>(bytes + 0x368) = 0;
++int KYTY_SYSV_ABI CreateFixedContext(void** out, const MemoryParameters* params) {
++	const bool large = params != nullptr && params->profile == 1;
++	return CreateContext(out, params, large ? 7680 : 3840, large ? 4320 : 2160, nullptr, false);
++}
+ 
+-	return OK;
++int KYTY_SYSV_ABI CreatePrivateContext(void** out, const ContextParameters* params) {
++	return CreateContext(out, params == nullptr ? nullptr : &params->memory,
++	                     params == nullptr ? 0 : params->width,
++	                     params == nullptr ? 0 : params->height, nullptr, false);
+ }
+ 
+-static int KYTY_SYSV_ABI PsmlContextFinalize(void* context) {
+-	PRINT_NAME();
++int KYTY_SYSV_ABI CreateSharedContext(void** out, const ContextParameters* params) {
++	return CreateContext(
++	    out, params == nullptr ? nullptr : &params->memory, params == nullptr ? 0 : params->width,
++	    params == nullptr ? 0 : params->height, params == nullptr ? nullptr : params->shared, true);
++}
+ 
+-	const auto init_error = CheckInitialized();
+-	if (init_error != OK) {
+-		return init_error;
++int KYTY_SYSV_ABI ReleaseContext(void* context) {
++	std::lock_guard lock(g_mutex);
++	if (const int error = CheckContext(context); error != OK) {
++		return error;
+ 	}
+-	if (!HasKnownObjectMagic(context)) {
+-		return PSML_ERROR_INVALID_OBJECT;
++	auto& record = g_contexts.at(context);
++	if (record->shared != nullptr) {
++		--record->shared->contexts;
+ 	}
++	g_contexts.erase(context);
++	return OK;
++}
+ 
+-	*static_cast<uint32_t*>(context) = 0;
++int KYTY_SYSV_ABI GetPacketSize(const void* context, uint32_t* out_size) {
++	std::lock_guard lock(g_mutex);
++	if (const int error = CheckContext(context); error != OK) {
++		return error;
++	}
++	if (out_size == nullptr) {
++		return ARGUMENT_NULL;
++	}
++	*out_size = PACKET_DWORDS;
++	return OK;
++}
+ 
++int KYTY_SYSV_ABI Dispatch(const void* context, const CommandSpace* space,
++                           const DispatchParameters* params) {
++	std::lock_guard lock(g_mutex);
++	if (const int error = CheckContext(context); error != OK) {
++		return error;
++	}
++	if (space == nullptr || params == nullptr || space->cmd == nullptr) {
++		return ARGUMENT_NULL;
++	}
++	if (space->dwords < PACKET_DWORDS) {
++		return COMMAND_BUFFER_FULL;
++	}
++	if (space->dwords > 0x4001) {
++		return COMMAND_BUFFER_BAD;
++	}
++	if (params->output == nullptr || params->color == nullptr) {
++		return TEXTURE_NULL;
++	}
++	Graphics::ShaderTextureResource input, output;
++	std::memcpy(input.fields, params->color, sizeof(input.fields));
++	std::memcpy(output.fields, params->output, sizeof(output.fields));
++	namespace Gpu    = Graphics::Prospero;
++	const auto is_2d = [](const Graphics::ShaderTextureResource& descriptor) {
++		return !descriptor.IsNull() &&
++		       (descriptor.Type() == Gpu::ImageType::kColor2D ||
++		        descriptor.Type() == Gpu::ImageType::kColor2DArray) &&
++		       descriptor.TileMode() != Gpu::TileMode::kDepth &&
++		       descriptor.BaseLevel() <= descriptor.LastLevel() &&
++		       descriptor.LastLevel() <= descriptor.MaxMip() &&
++		       descriptor.BaseArray5() <= descriptor.Depth();
++	};
++	if (!is_2d(input) || !Pssr::IsColorFormat(input.Format())) {
++		return INVALID_TEXTURE;
++	}
++	if (!is_2d(output) || output.Format() != Gpu::BufferFormat::k11_11_10Float ||
++	    output.TileMode() != Gpu::TileMode::kStandard256B || output.BaseLevel() != 0 ||
++	    output.LastLevel() != 0 || output.MaxMip() != 0 || output.BaseArray5() != 0 ||
++	    output.Depth() != 0 || input.Base40() == output.Base40()) {
++		return INVALID_OUTPUT_TEXTURE;
++	}
++	const uint32_t input_width  = std::max(1u, (input.Width5() + 1u) >> input.BaseLevel());
++	const uint32_t input_height = std::max(1u, (input.Height5() + 1u) >> input.BaseLevel());
++	if (params->width == 0 || params->height == 0 || params->width > input_width ||
++	    params->height > input_height) {
++		return UNSUPPORTED_RENDER_SIZE;
++	}
++	const auto& record = *g_contexts.at(context);
++	if (uint32_t(output.Width5()) + 1 != record.width ||
++	    uint32_t(output.Height5()) + 1 != record.height) {
++		return INVALID_OUTPUT_TEXTURE;
++	}
++	// Reverse depth and auto exposure are bits 15 and 16.
++	uint32_t flags = (params->flags >> 15) & (Pssr::kReverseDepth | Pssr::kAutoExposure);
++	if ((params->flags & (VIEW_DEPTH | PASS_THROUGH)) != 0 || params->vr_lookup != nullptr ||
++	    (params->motion_gamma != 0.0f && params->motion_gamma != 1.0f)) {
++		flags |= Pssr::kSpatialOnly;
++	}
++	WritePacket(*space, MakeRequest(context, *params, flags,
++	                                params->pre_exposure == 0.0f ? 1.0f : params->pre_exposure));
+ 	return OK;
+ }
+ 
+-static int KYTY_SYSV_ABI PsmlGetWorkAreaSize(const void* object, uint32_t* out_size) {
+-	PRINT_NAME();
++int KYTY_SYSV_ABI LegacyDispatch(const void* context, const CommandSpace* space,
++                                 const LegacyDispatchParameters* legacy) {
++	if (legacy == nullptr) {
++		return Dispatch(context, space, nullptr);
++	}
++	DispatchParameters params {};
++	auto*              bytes = reinterpret_cast<uint8_t*>(&params);
++	std::memcpy(bytes, legacy->render, sizeof(legacy->render));
++	std::memcpy(bytes + offsetof(DispatchParameters, jitter), legacy->motion,
++	            sizeof(legacy->motion));
++	params.flags = legacy->flags & (REVERSE_DEPTH | PASS_THROUGH);
++	return Dispatch(context, space, &params);
++}
+ 
+-	const auto init_error = CheckInitialized();
+-	if (init_error != OK) {
+-		return init_error;
++int KYTY_SYSV_ABI GetMipmapBias(const void* context, float* bias, uint32_t width, uint32_t height) {
++	std::lock_guard lock(g_mutex);
++	if (const int error = CheckContext(context); error != OK) {
++		return error;
+ 	}
+-	if (!HasKnownObjectMagic(object)) {
+-		return PSML_ERROR_INVALID_OBJECT;
++	if (bias == nullptr) {
++		return ARGUMENT_NULL;
+ 	}
+-	if (out_size == nullptr) {
+-		return PSML_ERROR_INVALID_POINTER;
++	if (width == 0 || height == 0) {
++		return UNSUPPORTED_RENDER_SIZE;
+ 	}
++	*bias = std::log2(float(width) / float(g_contexts.at(context)->width)) - 1.0f;
++	return OK;
++}
+ 
+-	*out_size = 0x600;
++int KYTY_SYSV_ABI ValidateContext(const void* context) {
++	std::lock_guard lock(g_mutex);
++	return CheckContext(context);
++}
+ 
+-	return OK;
++} // namespace
++
++namespace Mfsr2 {
++
++LIB_VERSION("Psml_mfsr2", 1, "Psml", 1, 1);
++
++namespace {
++
++constexpr int      NOT_INITIALIZED           = static_cast<int>(0x8a8a0001u);
++constexpr int      ALREADY_INITIALIZED       = static_cast<int>(0x8a8a0002u);
++constexpr int      INVALID_PROFILE           = static_cast<int>(0x8a8a0003u);
++constexpr int      INVALID_CONTEXT           = static_cast<int>(0x8a8a0005u);
++constexpr int      COMMAND_BUFFER_CORRUPTED  = static_cast<int>(0x8a8a0007u);
++constexpr int      ARGUMENT_NULL             = static_cast<int>(0x8a8a0009u);
++constexpr int      TEXTURE_NULL              = static_cast<int>(0x8a8a000au);
++constexpr int      INVALID_TEXTURE           = static_cast<int>(0x8a8a000bu);
++constexpr int      INVALID_PARAMETER         = static_cast<int>(0x8a8a000du);
++constexpr int      UNSUPPORTED_RENDER_SIZE   = static_cast<int>(0x8a8a000eu);
++constexpr int      NOT_AVAILABLE             = static_cast<int>(0x8a8a0012u);
++constexpr int      INVALID_SHARED_RESOURCES  = static_cast<int>(0x8a8a0014u);
++constexpr int      TOO_MANY_SHARED_RESOURCES = static_cast<int>(0x8a8a0015u);
++constexpr uint64_t SHARED_BLOCK_COUNT        = 123;
++constexpr uint32_t DISPATCH_DWORDS           = 0x800;
++
++struct SharedParameters {
++	MemoryParameters memory;
++	uint16_t         max_width;
++	uint16_t         max_height;
++	uint32_t         reserved;
++};
++
++struct ContextParameters {
++	uint32_t                 profile;
++	uint32_t                 reserved;
++	const void*              shared;
++	const DirectMemoryBlock* blocks;
++	uint64_t                 block_count;
++	const char*              name;
++	uint16_t                 width;
++	uint16_t                 height;
++	uint32_t                 color_space;
++};
++static_assert(offsetof(ContextParameters, width) == 0x28);
++
++struct DispatchParameters {
++	const uint32_t* output;
++	const uint32_t* color;
++	const uint32_t* motion;
++	const uint32_t* depth;
++	const uint32_t* exposure;
++	const uint32_t* particle_mask;
++	float           pre_exposure;
++	uint32_t        x;
++	uint32_t        y;
++	uint32_t        width;
++	uint32_t        height;
++	float           jitter[2];
++	float           motion_scale[2];
++	float           motion_offset[2];
++	float           depth_range[2];
++	uint8_t         reset;
++	uint8_t         reserved;
++	uint8_t         encoding; // 0 is linear
++	uint8_t         particle_bits;
++	uint32_t        flags;
++};
++static_assert(offsetof(DispatchParameters, x) == 0x34);
++static_assert(offsetof(DispatchParameters, flags) == 0x68);
++
++struct Context {
++	bool     used;
++	uint32_t width;
++	uint32_t height;
++	bool     dispatched;
++};
++
++bool    g_initialized = false;
++bool    g_shared      = false;
++Context g_contexts[4] {};
++
++int CheckSharedParameters(const void* out, const SharedParameters* params) {
++	if (out == nullptr || params == nullptr) {
++		return ARGUMENT_NULL;
++	}
++	if (params->memory.profile != 0) {
++		return INVALID_PROFILE;
++	}
++	return params->max_width < 960 || params->max_width > 7680 || params->max_height < 540 ||
++	               params->max_height > 4320
++	           ? INVALID_PARAMETER
++	           : OK;
+ }
+ 
+-static int KYTY_SYSV_ABI PsmlDispatch(void* context, uint64_t command, uint64_t params) {
+-	PRINT_NAME();
++int CheckContextParameters(const void* out, const ContextParameters* params) {
++	if (out == nullptr || params == nullptr) {
++		return ARGUMENT_NULL;
++	}
++	if (params->profile != 0) {
++		return INVALID_PROFILE;
++	}
++	if (params->shared == nullptr) {
++		return INVALID_SHARED_RESOURCES;
++	}
++	return params->reserved != 0 || params->width == 0 || params->height == 0 ||
++	               params->color_space >= 2
++	           ? INVALID_PARAMETER
++	           : OK;
++}
+ 
+-	const auto init_error = CheckInitialized();
+-	if (init_error != OK) {
+-		return init_error;
++uint64_t ContextBlockCount(const ContextParameters& params) {
++	const uint64_t bytes =
++	    uint64_t {8} * ((params.width + 7u) & ~7u) * ((params.height + 7u) & ~7u) + 0x7f00;
++	return (bytes + MEMORY_BLOCK_SIZE - 1) / MEMORY_BLOCK_SIZE;
++}
++
++int CheckDispatch(const Context* context, const CommandSpace* space,
++                  const DispatchParameters* params) {
++	if (context == nullptr) {
++		return INVALID_CONTEXT;
++	}
++	if (params == nullptr) {
++		return ARGUMENT_NULL;
++	}
++	if (params->reserved != 0) {
++		return INVALID_PARAMETER;
++	}
++	if (params->output == nullptr) {
++		return TEXTURE_NULL;
++	}
++	if (params->pre_exposure <= 0.0f || !std::isfinite(params->pre_exposure)) {
++		return INVALID_PARAMETER;
++	}
++	if (params->width == 0 || params->height == 0 || params->width > context->width ||
++	    params->height > context->height) {
++		return UNSUPPORTED_RENDER_SIZE;
+ 	}
+-	if (!HasKnownObjectMagic(context)) {
+-		return PSML_ERROR_INVALID_OBJECT;
++	Graphics::ShaderTextureResource output, color;
++	std::memcpy(output.fields, params->output, sizeof(output.fields));
++	if (output.Width5() + 1u < context->width || output.Height5() + 1u < context->height) {
++		return INVALID_TEXTURE;
+ 	}
+-	if (command == 0 || params == 0) {
+-		return PSML_ERROR_INVALID_POINTER;
++	const auto is_valid = [](const Graphics::ShaderTextureResource& descriptor) {
++		return Pssr::IsColorFormat(descriptor.Format()) &&
++		       descriptor.Type() == Graphics::Prospero::ImageType::kColor2D &&
++		       descriptor.BaseLevel() == 0 && descriptor.LastLevel() == 0 &&
++		       descriptor.BaseArray5() == 0 && descriptor.Depth() == 0;
++	};
++	if (!is_valid(output)) {
++		return INVALID_TEXTURE;
+ 	}
++	if (params->color == nullptr) {
++		return TEXTURE_NULL;
++	}
++	std::memcpy(color.fields, params->color, sizeof(color.fields));
++	if (!is_valid(color) || params->x + params->width > color.Width5() + 1u ||
++	    params->y + params->height > color.Height5() + 1u) {
++		return INVALID_TEXTURE;
++	}
++	return space->dwords < PACKET_DWORDS ? COMMAND_BUFFER_CORRUPTED : OK;
++}
+ 
++int KYTY_SYSV_ABI Initialize() {
++	std::lock_guard lock(g_mutex);
++	if (g_initialized) {
++		return ALREADY_INITIALIZED;
++	}
++	if (!Loader::SystemContentIsTrinityMode()) {
++		return NOT_AVAILABLE;
++	}
++	g_initialized = true;
+ 	return OK;
+ }
+ 
+-static int KYTY_SYSV_ABI PsmlGetProgress(const void* object, float* out_progress,
+-                                         uint32_t /*frame_index*/) {
+-	PRINT_NAME();
++int KYTY_SYSV_ABI GetSharedRequirements(MemoryRequirements* out, const SharedParameters* params) {
++	std::lock_guard lock(g_mutex);
++	if (!g_initialized) {
++		return NOT_INITIALIZED;
++	}
++	if (const int error = CheckSharedParameters(out, params); error != OK) {
++		return error;
++	}
++	*out = {MEMORY_BLOCK_SIZE, MEMORY_BLOCK_SIZE, SHARED_BLOCK_COUNT};
++	return OK;
++}
+ 
+-	const auto init_error = CheckInitialized();
+-	if (init_error != OK) {
+-		return init_error;
++int KYTY_SYSV_ABI CreateSharedResources(void** out, const SharedParameters* params) {
++	std::lock_guard lock(g_mutex);
++	if (!g_initialized) {
++		return NOT_INITIALIZED;
+ 	}
+-	if (!HasKnownObjectMagic(object)) {
+-		return PSML_ERROR_INVALID_OBJECT;
++	if (g_shared) {
++		return TOO_MANY_SHARED_RESOURCES;
+ 	}
+-	if (out_progress == nullptr) {
+-		return PSML_ERROR_INVALID_POINTER;
++	if (const int error = CheckSharedParameters(out, params); error != OK) {
++		return error;
+ 	}
+-
+-	*out_progress = 0.0f;
+-
++	if (params->reserved != 0 || params->memory.block_count != SHARED_BLOCK_COUNT) {
++		return INVALID_PARAMETER;
++	}
++	g_shared = true;
++	*out     = &g_shared;
+ 	return OK;
+ }
+ 
+-static int KYTY_SYSV_ABI PsmlRequestCapture(const void* object) {
+-	PRINT_NAME();
++int KYTY_SYSV_ABI ReleaseSharedResources(void* /*resources*/) {
++	std::lock_guard lock(g_mutex);
++	if (!g_initialized) {
++		return NOT_INITIALIZED;
++	}
++	g_shared = false;
++	return OK;
++}
+ 
+-	const auto init_error = CheckInitialized();
+-	if (init_error != OK) {
+-		return init_error;
++int KYTY_SYSV_ABI GetContextRequirements(MemoryRequirements* out, const ContextParameters* params) {
++	std::lock_guard lock(g_mutex);
++	if (!g_initialized) {
++		return NOT_INITIALIZED;
+ 	}
+-	if (!HasKnownObjectMagic(object)) {
+-		return PSML_ERROR_INVALID_OBJECT;
++	if (const int error = CheckContextParameters(out, params); error != OK) {
++		return error;
+ 	}
+-
++	*out = {MEMORY_BLOCK_SIZE, MEMORY_BLOCK_SIZE, ContextBlockCount(*params)};
+ 	return OK;
+ }
+ 
+-static int KYTY_SYSV_ABI PsmlValidateObject(const void* object) {
+-	PRINT_NAME();
++int KYTY_SYSV_ABI CreateContext(Context** out, const ContextParameters* params) {
++	std::lock_guard lock(g_mutex);
++	if (!g_initialized) {
++		return NOT_INITIALIZED;
++	}
++	auto* slot = std::ranges::find(g_contexts, false, &Context::used);
++	if (slot == std::end(g_contexts)) {
++		return TOO_MANY_SHARED_RESOURCES;
++	}
++	if (const int error = CheckContextParameters(out, params); error != OK) {
++		return error;
++	}
++	if (params->block_count != ContextBlockCount(*params)) {
++		return INVALID_PARAMETER;
++	}
++	*slot = {true, params->width, params->height};
++	*out  = slot;
++	return OK;
++}
+ 
+-	const auto init_error = CheckInitialized();
+-	if (init_error != OK) {
+-		return init_error;
++int KYTY_SYSV_ABI ReleaseContext(Context* context) {
++	std::lock_guard lock(g_mutex);
++	if (!g_initialized) {
++		return NOT_INITIALIZED;
+ 	}
+-	if (!HasKnownObjectMagic(object)) {
+-		return PSML_ERROR_INVALID_OBJECT;
++	context->used = false;
++	return OK;
++}
++
++int KYTY_SYSV_ABI GetDispatchDwords(const Context* /*context*/, uint32_t* out) {
++	std::lock_guard lock(g_mutex);
++	if (!g_initialized) {
++		return NOT_INITIALIZED;
+ 	}
++	*out = DISPATCH_DWORDS;
++	return OK;
++}
+ 
++int KYTY_SYSV_ABI GetDispatchPackets(Context* context, const CommandSpace* space,
++                                     const DispatchParameters* params) {
++	std::lock_guard lock(g_mutex);
++	if (!g_initialized) {
++		return NOT_INITIALIZED;
++	}
++	if (const int error = CheckDispatch(context, space, params); error != OK) {
++		if (space->dwords != 0) {
++			space->cmd[0] = KYTY_PM4(space->dwords, Pm4::IT_NOP, Pm4::R_ZERO);
++		}
++		return error;
++	}
++	constexpr uint32_t DILATED_MOTION = 1u << 2;
++	// Reverse depth and auto exposure are bits 0 and 1.
++	uint32_t flags = params->flags & (Pssr::kReverseDepth | Pssr::kAutoExposure);
++	if (params->encoding != 0 || (params->flags & DILATED_MOTION) != 0) {
++		flags |= Pssr::kSpatialOnly;
++	}
++	// A context's first dispatch starts its history.
++	if (!std::exchange(context->dispatched, true)) {
++		flags |= Pssr::kReset;
++	}
++	WritePacket(*space, MakeRequest(context, *params, flags, params->pre_exposure));
+ 	return OK;
+ }
+ 
+-} // namespace Psml
++} // namespace
++
++LIB_DEFINE(InitPsmlMfsr2_1) {
++	LIB_FUNC("o+NM86gEwFE", Initialize);
++	LIB_FUNC("1ic5q-kdOsc", GetSharedRequirements);
++	LIB_FUNC("gMduXCLYrNg", CreateSharedResources);
++	LIB_FUNC("0GAw7SmkwII", ReleaseSharedResources);
++	LIB_FUNC("5z2gBlqxJ+0", GetContextRequirements);
++	LIB_FUNC("m9JLPc3wOQw", CreateContext);
++	LIB_FUNC("Kyy1baXgaVU", ReleaseContext);
++	LIB_FUNC("ZLL31lzzxr4", GetDispatchDwords);
++	LIB_FUNC("lrJwpLjKXRc", GetDispatchPackets);
++}
++
++} // namespace Mfsr2
+ 
+ LIB_DEFINE(InitPsml_1) {
+-	LIB_FUNC("3WVD91e12ZQ", Psml::PsmlInitialize);
+-	LIB_FUNC("+2KpvixvL6E", Psml::PsmlGetMainMemoryRequirements);
+-	LIB_FUNC("eWoKNeB6V-k", Psml::PsmlSharedResourcesInitialize);
+-	LIB_FUNC("jEevBXmagOQ", Psml::PsmlSharedResourcesFinalize);
+-	LIB_FUNC("EO9YQXmJEN8", Psml::PsmlGetContextMemoryRequirements);
+-	LIB_FUNC("IMlj247LdTo", Psml::PsmlGetContextMemoryRequirements);
+-	LIB_FUNC("sjTyYheKTrU", Psml::PsmlGetContextMemoryRequirements);
+-	LIB_FUNC("ArakEpzsZo0", Psml::PsmlGetContextMemoryRequirements);
+-	LIB_FUNC("VGjrQa-WqdU", Psml::PsmlGetContextMemoryRequirements);
+-	LIB_FUNC("2ecEbQaf9VU", Psml::PsmlContextInitialize);
+-	LIB_FUNC("vUk2pWMx3KQ", Psml::PsmlContextInitialize);
+-	LIB_FUNC("gxv3i+MTEzU", Psml::PsmlContextInitialize);
+-	LIB_FUNC("JaLBe0P3jSU", Psml::PsmlContextFinalize);
+-	LIB_FUNC("AHalTX9wFZY", Psml::PsmlGetWorkAreaSize);
+-	LIB_FUNC("RUNLFro+qok", Psml::PsmlDispatch);
+-	LIB_FUNC("GHna9-DvnUk", Psml::PsmlGetProgress);
+-	LIB_FUNC("GJY0MvuTcs8", Psml::PsmlRequestCapture);
+-	LIB_FUNC("LXq+6mIxpCw", Psml::PsmlValidateObject);
+-	LIB_FUNC("FSGaTQze0UY", Psml::PsmlValidateObject);
+-}
+-
+-} // namespace LibPsml
+-
+-} // namespace Libs
++	LIB_FUNC("3WVD91e12ZQ", Initialize);
++	LIB_FUNC("+2KpvixvL6E", GetSharedRequirements);
++	LIB_FUNC("eWoKNeB6V-k", CreateSharedResources);
++	LIB_FUNC("jEevBXmagOQ", ReleaseSharedResources);
++	LIB_FUNC("EO9YQXmJEN8", GetContextRequirements);
++	LIB_FUNC("IMlj247LdTo", GetContextRequirements);
++	LIB_FUNC("sjTyYheKTrU", GetContextRequirements);
++	LIB_FUNC("ArakEpzsZo0", GetContextRequirements);
++	LIB_FUNC("VGjrQa-WqdU", GetContextRequirements);
++	LIB_FUNC("2ecEbQaf9VU", CreateFixedContext);
++	LIB_FUNC("vUk2pWMx3KQ", CreatePrivateContext);
++	LIB_FUNC("gxv3i+MTEzU", CreateSharedContext);
++	LIB_FUNC("fccGInHrj8A", CreateSharedContext);
++	LIB_FUNC("JaLBe0P3jSU", ReleaseContext);
++	LIB_FUNC("AHalTX9wFZY", GetPacketSize);
++	LIB_FUNC("RUNLFro+qok", LegacyDispatch);
++	LIB_FUNC("94iBp3KvIuI", Dispatch);
++	LIB_FUNC("GHna9-DvnUk", GetMipmapBias);
++	LIB_FUNC("GJY0MvuTcs8", ValidateContext);
++	LIB_FUNC("LXq+6mIxpCw", ValidateContext);
++	LIB_FUNC("FSGaTQze0UY", ValidateContext);
++	Mfsr2::InitPsmlMfsr2_1(s);
++}
++
++} // namespace Libs::LibPsml
+diff --git a/src/loader/systemContent.cpp b/src/loader/systemContent.cpp
+index 6db2bae5..be515f74 100644
+--- a/src/loader/systemContent.cpp
++++ b/src/loader/systemContent.cpp
+@@ -7,6 +7,7 @@
+ #include "common/singleton.h"
+ #include "common/threads.h"
+ 
++#include <atomic>
+ #include <algorithm>
+ #include <charconv>
+ #include <cstdint>
+@@ -678,4 +679,16 @@ bool SystemContentGetChunksNum(uint32_t* num) {
+ 	return sc->playgo.GetChunksNum(num);
+ }
+ 
++namespace {
++std::atomic_bool g_trinity_mode {false};
++} // namespace
++
++bool SystemContentIsTrinityMode() {
++	return g_trinity_mode.load(std::memory_order_relaxed);
++}
++
++void SystemContentSetTrinityMode(bool trinity) {
++	g_trinity_mode.store(trinity, std::memory_order_relaxed);
++}
++
+ } // namespace Loader
+diff --git a/src/loader/systemContent.h b/src/loader/systemContent.h
+index 77884764..90a828ae 100644
+--- a/src/loader/systemContent.h
++++ b/src/loader/systemContent.h
+@@ -12,6 +12,9 @@ namespace Loader {
+ 
+ void     SystemContentLoadParamSfo(const std::filesystem::path& file_name);
+ bool     SystemContentParamSfoGetInt(const char* name, int32_t* value);
++// PS5 Pro (Trinity) mode: the console reports Pro and libPsml (PSSR) is available.
++bool     SystemContentIsTrinityMode();
++void     SystemContentSetTrinityMode(bool trinity);
+ bool     SystemContentParamSfoGetString(const char* name, std::string* value);
+ bool     SystemContentParamSfoGetString(const char* name, char* value, size_t value_size);
+ uint64_t SystemContentGetFlexibleMemorySize();
+-- 
+2.0
+

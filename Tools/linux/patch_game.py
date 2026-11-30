@@ -8,6 +8,7 @@ ELF, so the launcher can select a variant instead of exposing dead switches.
 Variants (only those whose patches matched are written):
   AstroBot                          base
   AstroBot-NonRT                    faster lighting (non-tiled renderer)
+  AstroBot-SoftAssert               soft command-buffer assert
   AstroBot-Ultrawide                21:9 render aspect
   AstroBot-NonRT-Ultrawide
   AstroBot-NonRT-SoftAssert         soft command-buffer assert
@@ -21,12 +22,15 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import re
+import struct
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
 GENERATED_VARIANTS = (
+    "AstroBot-SoftAssert",
     "AstroBot-NonRT",
     "AstroBot-Ultrawide",
     "AstroBot-NonRT-Ultrawide",
@@ -101,10 +105,68 @@ def load_toml_patches(directory: Path, names: list[str]) -> list[tuple[str, byte
     return patches
 
 
+# The soft command-buffer assert, found by structure instead of SOFT_ASSERT's bytes, which carry the
+# RIP displacements of the build they were taken from (EU 01.018 differs in three: none matched).
+# The function: three LEAs (file, condition, message), line 31, the assert handler, `int 0x42`, the
+# Japanese message, a log call, `int 0x41`, return 0. The one whose message is the command buffer's
+# overflow gets SOFT_ASSERT's two edits: a jump from +4 to the log call (skipping the handler and
+# `int 0x42`) and `int 0x41` turned into NOPs, so it logs and returns 0, which the NULL-memcpy
+# guards in BASE_PATCHES handle. Exactly one verified match, or nothing is changed.
+SOFT_ASSERT_SHAPE = re.compile(
+    rb"\x55\x48\x89\xe5\x48\x8d\x3d....\x48\x8d\x0d....\x4c\x8d\x05(....)\xbe\x1f\x00\x00\x00"
+    rb"\xba\x01\x00\x00\x00\x31\xc0\xe8....\x85\xc0\x74\x02\xcd\x42\x48\x8d\x3d....\x31\xc0\xe8...."
+    rb"\xcd\x41\x31\xc0\x5d\xc3", re.DOTALL)
+SOFT_ASSERT_MESSAGE = b"There are too many objects/batches in this scene."
+
+
+def elf_loads(buffer: bytes | bytearray) -> list[tuple[int, int, int]]:
+    """(file offset, virtual address, file size) of each PT_LOAD segment of an ELF64."""
+    phoff, = struct.unpack_from("<Q", buffer, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", buffer, 0x36)
+    loads = []
+    for i in range(phnum):
+        p_type, _, p_offset, p_vaddr, _, p_filesz = struct.unpack_from("<IIQQQQ", buffer, phoff + i * phentsize)
+        if p_type == 1:
+            loads.append((p_offset, p_vaddr, p_filesz))
+    return loads
+
+
+def soft_assert(buffer: bytearray) -> int:
+    """Applies the soft command-buffer assert; returns 1, or 0 when not exactly one site matches."""
+    loads = elf_loads(buffer)
+
+    def to_va(offset: int) -> int | None:
+        return next((va + offset - fo for fo, va, size in loads if fo <= offset < fo + size), None)
+
+    def to_offset(va: int) -> int | None:
+        return next((fo + va - base for fo, base, size in loads if base <= va < base + size), None)
+
+    sites = []
+    for match in SOFT_ASSERT_SHAPE.finditer(buffer):
+        start = match.start()
+        lea_end = to_va(start + 25)  # the message LEA (r8) ends at +25
+        if lea_end is None:
+            continue
+        message = to_offset(lea_end + struct.unpack("<i", match.group(1))[0])
+        if message is not None and buffer[message:message + len(SOFT_ASSERT_MESSAGE)] == SOFT_ASSERT_MESSAGE:
+            sites.append(start)
+    if len(sites) != 1:
+        log(f"==   soft command-buffer assert: {len(sites)} verified site(s), need exactly one")
+        return 0
+    start = sites[0]
+    buffer[start + 4:start + 6] = b"\xeb\x2a"     # jmp +0x2a: to the message LEA at +48
+    buffer[start + 62:start + 64] = b"\x90\x90"   # int 0x41 -> nop nop
+    return 1
+
+
 def write_variant(run: Path, base: bytes | bytearray, patches, label: str, written: list[str]) -> bytearray | None:
     buffer = bytearray(base)
-    for name, original, patched in patches:
-        count = apply_all(buffer, name, original, patched)
+    for patch in patches:
+        if callable(patch):
+            name, count = patch.__name__, patch(buffer)
+        else:
+            name, original, patched = patch
+            count = apply_all(buffer, name, original, patched)
         if count == 0:
             log(f"==   {label}: '{name}' did not match; variant skipped")
             return None
@@ -174,6 +236,10 @@ def main(argv: list[str]) -> int:
     ultra_patch = [(ULTRAWIDE[0], bytes.fromhex(ULTRAWIDE[1]), bytes.fromhex(ULTRAWIDE[2]))]
     if write_variant(run, base, ultra_patch, "Ultrawide", written) is not None:
         features["ultrawide"] = True
+    # The default renderer with the soft command-buffer assert: heavy scenes (Pro mode, e.g. the
+    # gorilla level) overflow even the 16 MiB worker buffers, and the stock assert ends the game.
+    if write_variant(run, base, [soft_assert], "SoftAssert", written) is not None:
+        features["softAssert"] = True
 
     # Faster lighting (non-tiled renderer + GI probes off).
     if lighting:
@@ -192,7 +258,7 @@ def main(argv: list[str]) -> int:
             log("==   wrote AstroBot-NonRT")
 
     if "AstroBot-NonRT" in written:
-        soft_patch = [(SOFT_ASSERT[0], bytes.fromhex(SOFT_ASSERT[1]), bytes.fromhex(SOFT_ASSERT[2]))]
+        soft_patch = [soft_assert]
         if write_variant(run, nonrt, soft_patch, "NonRT-SoftAssert", written) is not None:
             features["softAssert"] = True
         nonrt_ultra = write_variant(run, nonrt, ultra_patch, "NonRT-Ultrawide", written)

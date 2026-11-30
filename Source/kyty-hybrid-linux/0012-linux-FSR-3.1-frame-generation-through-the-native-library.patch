@@ -1,0 +1,295 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Mon, 30 Nov 2026 02:10:00 +0100
+Subject: [PATCH] linux: FSR 3.1 frame generation through the native library
+
+ASTROHYBRID_FSRFG=1 turns on the AstroHybrid FSR frame generation (fsr.cpp,
+FSR 3.1.6 with its frame-interpolation swapchain), which was Windows-only
+(AMD's signed DLLs, KYTY_FFX). On Linux it is always built in (KYTY_FSR_FG),
+with the FidelityFX headers in src/fsr4/include, and loads the native
+libamd_fidelityfx_framegeneration_vk.so that Tools/fsr3 builds from the SDK
+2.4.0 sources (fsr3/ next to the game, or ASTROHYBRID_FSR_PATH).
+
+- Pro mode: PSSR replaces the game's temporal pass, where frame generation
+  takes depth and motion vectors (dlss.cpp TagFrameGen), so renderPssr tags
+  the frame with PSSR's depth, motion vectors and jitter (any PSSR upscaler).
+- RADV's graphics family has one queue, so FSR's three queues come from the
+  compute family; the upload DMA queue (KYTY_UPLOAD_DMA_COMPUTE) now shares
+  that family as its fourth queue instead of being turned off.
+- ASTROHYBRID_FSRFG_GENERATE=0 (diagnostic): the swapchain without a frame
+  generation context, presenting every frame once.
+
+RX 7900 XTX, RADV, Sky Garden, Pro mode with FSR 4: every rendered frame gets
+a generated one (2.00 shown per game frame). Window 1920x1080 (HDR10
+passthrough): ~55 rendered fps, ~110 shown. 3840x2160 display: 50 rendered
+(100 shown) against 55 without, ~1.8 ms per rendered frame. Not done: the
+HUD-less copy never triggers for Astro Bot (its HUD is merged into the display
+buffer by one opaque composite draw), so the HUD is interpolated with the
+picture.
+---
+diff --git a/src/graphics/host_gpu/renderer/fsr.cpp b/src/graphics/host_gpu/renderer/fsr.cpp
+index a849408..4b86ba1 100644
+--- a/src/graphics/host_gpu/renderer/fsr.cpp
++++ b/src/graphics/host_gpu/renderer/fsr.cpp
+@@ -24,15 +24,36 @@
+ #define WIN32_LEAN_AND_MEAN
+ #endif
+ #include <windows.h>
++#else
++#include <dlfcn.h>
++#include <unistd.h>
+ #endif
+ 
+-#if KYTY_FFX
+-// AMD FSR SDK 2.4 (KYTY_FFX_SDK_DIR: api/include and framegeneration/include).
++// KYTY_FSR_FG: frame generation built in. Windows: with KYTY_FFX (the SDK's headers, its signed DLLs at
++// run time). Linux: always, with the FidelityFX headers in src/fsr4/include and the native FSR 3.1
++// frame-generation library Tools/fsr3 builds from the SDK's sources (fsr3/ next to the game).
++#if !defined(KYTY_FSR_FG)
++#if defined(_WIN32)
++#define KYTY_FSR_FG KYTY_FFX
++#else
++#define KYTY_FSR_FG 1
++#endif
++#endif
++
++#if KYTY_FSR_FG
++// AMD FSR SDK 2.4 (KYTY_FFX_SDK_DIR: api/include and framegeneration/include; Linux: src/fsr4/include).
++#if !defined(_WIN32)
++// The headers mark the entry points __declspec(dllexport); this module only loads them.
++#define __declspec(x)
++#endif
+ #include <ffx_api.h>
+ #include <ffx_api_types.h>
+ #include <ffx_framegeneration.h>
+ #include <vk/ffx_api_framegeneration_vk.h>
+ #include <vk/ffx_api_vk.h>
++#if !defined(_WIN32)
++#undef __declspec
++#endif
+ #endif
+ 
+ namespace Libs::Graphics::Fsr {
+@@ -52,7 +73,7 @@ bool FrameGenRequested() {
+ 	return requested;
+ }
+ 
+-#if !KYTY_FFX
++#if !KYTY_FSR_FG
+ 
+ uint32_t ExtraQueues(uint32_t, uint32_t) {
+ 	return 0;
+@@ -164,7 +185,11 @@ constexpr std::array<const char*, static_cast<size_t>(Skip::Count)> SKIP_NAMES {
+ struct State {
+ 	// Library.
+ 	bool                 library_tried = false;
++#if defined(_WIN32)
+ 	HMODULE              module        = nullptr;
++#else
++	void*                module        = nullptr;
++#endif
+ 	PfnFfxCreateContext  create        = nullptr;
+ 	PfnFfxDestroyContext destroy       = nullptr;
+ 	PfnFfxConfigure      configure     = nullptr;
+@@ -484,6 +509,7 @@ void Message(uint32_t type, const wchar_t* message) {
+ 	}
+ }
+ 
++#if defined(_WIN32)
+ std::string ModuleFolder() {
+ 	HMODULE self = nullptr;
+ 	char    path[MAX_PATH] {};
+@@ -496,6 +522,19 @@ std::string ModuleFolder() {
+ 	const auto  slash = text.find_last_of("\\/");
+ 	return slash == std::string::npos ? std::string(".") : text.substr(0, slash);
+ }
++#else
++// Linux: the folder of the game executable; the native library lives in its fsr3/ folder.
++std::string ModuleFolder() {
++	char          path[4096] {};
++	const ssize_t length = readlink("/proc/self/exe", path, sizeof(path) - 1);
++	if (length <= 0) {
++		return ".";
++	}
++	std::string text(path, static_cast<size_t>(length));
++	const auto  slash = text.find_last_of('/');
++	return (slash == std::string::npos ? std::string(".") : text.substr(0, slash)) + "/fsr3";
++}
++#endif
+ 
+ bool LoadFfx() {
+ 	auto& s = Get();
+@@ -505,6 +544,7 @@ bool LoadFfx() {
+ 	s.library_tried        = true;
+ 	const char*       path = std::getenv("ASTROHYBRID_FSR_PATH");
+ 	const std::string folder = path != nullptr && path[0] != '\0' ? std::string(path) : ModuleFolder();
++#if defined(_WIN32)
+ 	const std::string dll    = folder + "\\amd_fidelityfx_loader_vk.dll";
+ 	// The effect itself: the loader looks for it next to the game's executable and next to itself.
+ 	const std::string effect = folder + "\\amd_fidelityfx_framegeneration_vk.dll";
+@@ -521,6 +561,23 @@ bool LoadFfx() {
+ 		return false;
+ 	}
+ 	const auto symbol = [&](const char* name) { return reinterpret_cast<void*>(GetProcAddress(s.module, name)); };
++#else
++	// The native library is the FidelityFX API core with the frame-generation providers linked in
++	// (Tools/fsr3, provider_list_fg.cpp): no loader in between.
++	const std::string dll = folder + "/libamd_fidelityfx_framegeneration_vk.so";
++	if (access(dll.c_str(), R_OK) != 0) {
++		std::printf("FSR FG: %s is missing (Tools/fsr3/build.sh builds it): off\n", dll.c_str());
++		std::fflush(stdout);
++		return false;
++	}
++	s.module = dlopen(dll.c_str(), RTLD_NOW | RTLD_LOCAL);
++	if (s.module == nullptr) {
++		std::printf("FSR FG: cannot load %s (%s): off\n", dll.c_str(), dlerror());
++		std::fflush(stdout);
++		return false;
++	}
++	const auto symbol = [&](const char* name) { return dlsym(s.module, name); };
++#endif
+ 	s.create    = reinterpret_cast<PfnFfxCreateContext>(symbol("ffxCreateContext"));
+ 	s.destroy   = reinterpret_cast<PfnFfxDestroyContext>(symbol("ffxDestroyContext"));
+ 	s.configure = reinterpret_cast<PfnFfxConfigure>(symbol("ffxConfigure"));
+@@ -1348,7 +1405,10 @@ void PresentStart(uint64_t frame) {
+ 			render_height = slot.height;
+ 		}
+ 	}
+-	if (render_width != 0) {
++	// ASTROHYBRID_FSRFG_GENERATE=0 (diagnostic): no frame generation context, so the swapchain
++	// presents every rendered frame once through its own present path.
++	static const bool generate = !EnvIs("ASTROHYBRID_FSRFG_GENERATE", "0");
++	if (render_width != 0 && generate) {
+ 		EnsureFrameGenContext(render_width, render_height);
+ 	}
+ 	if (s.frame_gen_context == nullptr) {
+diff --git a/src/graphics/host_gpu/renderer/renderPssr.cpp b/src/graphics/host_gpu/renderer/renderPssr.cpp
+index e3663df..828541e 100644
+--- a/src/graphics/host_gpu/renderer/renderPssr.cpp
++++ b/src/graphics/host_gpu/renderer/renderPssr.cpp
+@@ -13,6 +13,7 @@
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/renderer/image/image.h"
+ #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
++#include "graphics/host_gpu/renderer/frameGen.h"
+ #include "graphics/host_gpu/renderer/pssrUpscale.h"
+ #include "graphics/host_gpu/renderer/render.h"
+ #include "graphics/host_gpu/renderer/renderContext.h"
+@@ -296,7 +297,8 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
+ 	const bool upscaler = PssrUpscale::Enabled() && PssrUpscale::Accepts(request) &&
+ 	                      parameters.output_channels[0] == 0 && parameters.output_channels[1] == 1 &&
+ 	                      parameters.output_channels[2] == 2;
+-	if (upscaler || (ProbeEnabled() && PssrUpscale::Accepts(request))) {
++	// ASTROHYBRID_FSRFG (fsr.h) needs PSSR's depth and motion vectors too, with any upscaler.
++	if (upscaler || ((ProbeEnabled() || FrameGen::Active()) && PssrUpscale::Accepts(request))) {
+ 		for (size_t i = 0; i < upscale_words.size(); ++i) {
+ 			ShaderTextureResource descriptor {};
+ 			std::copy_n(upscale_words[i], 8, descriptor.fields);
+@@ -388,6 +390,31 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
+ 	source.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, range(source_view), command);
+ 	destination.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite, range(destination_view),
+ 	                    command);
++	// ASTROHYBRID_FSRFG (fsr.h): in Pro mode PSSR replaces the game's temporal pass, where frame
++	// generation otherwise takes its inputs (dlss.cpp's TagFrameGen), so this frame is tagged here
++	// with PSSR's depth and motion vectors (motion_scale -size and jitter in render pixels, the
++	// conventions TagFrame expects: its UV jitter times the size is this one).
++	if (FrameGen::Active() && upscale_bindings[0] && upscale_bindings[1] && request.width != 0 && request.height != 0) {
++		const auto input_of = [&](const TextureBinding& binding) {
++			auto& image = cache.GetImage(binding.image_id);
++			image.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, range(binding.desc.view_info),
++			              command);
++			FrameGen::ImageInput in;
++			in.image  = static_cast<VkImage>(image.backing.image);
++			in.view   = static_cast<VkImageView>(binding.image_view);
++			in.format = static_cast<VkFormat>(image.backing.format);
++			in.layout = VK_IMAGE_LAYOUT_GENERAL;
++			in.width  = image.info.extent.width;
++			in.height = image.info.extent.height;
++			in.usage  = static_cast<uint32_t>(static_cast<VkImageUsageFlags>(image.backing.usage));
++			in.flags  = static_cast<uint32_t>(static_cast<VkImageCreateFlags>(image.backing.flags));
++			return in;
++		};
++		const float jitter_uv[2] = {request.jitter[0] / static_cast<float>(request.width),
++		                            request.jitter[1] / static_cast<float>(request.height)};
++		(void)FrameGen::TagFrame(static_cast<VkCommandBuffer>(command), input_of(*upscale_bindings[0]),
++		                         input_of(*upscale_bindings[1]), jitter_uv, request.width, request.height);
++	}
+ 	if (upscaler && upscale_bindings[0] && upscale_bindings[1]) {
+ 		// Whether a binding is a whole one-level, one-layer image, unswizzled in its channels.
+ 		const auto raw = [&](const TextureBinding& binding, uint32_t channels) {
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index c2f87a1..f2739d1 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -703,6 +703,8 @@ static void PrintGpuCapabilities(GraphicContext& graphics, const vk::PhysicalDev
+ // the game queue.
+ static uint32_t        g_fsr_first_queue = 0;
+ static uint32_t        g_fsr_queue_count = 0;
++// The upload DMA queue's index in its family: after FSR FG's queues when it shares their family.
++static uint32_t        g_transfer_queue_index = 0;
+ static GraphicContext* g_fsr_graphics    = nullptr;
+ // The family FSR's queues come from: the graphics family, or (when it has too few queues, as on
+ // Intel Arc with one graphics queue) a compute family that can present to the window
+@@ -817,14 +819,20 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 		// transfer-capable family runs; the ring and the shared buffers are concurrent across the
+ 		// two families either way. What moves off the command processor is the same as with SDMA:
+ 		// the staging copy of guest bytes and the deferred write protections (KYTY_DEFER_PROTECTS).
+-		// Not FSR FG's family when it took a separate one (RADV's graphics family has one queue):
+-		// a family may appear in only one VkDeviceQueueCreateInfo; upload DMA then stays off.
++		// FSR FG's family when it took a separate one (RADV's graphics family has one queue) only
++		// with a queue to spare after FSR's: a family may appear in only one VkDeviceQueueCreateInfo,
++		// so both are asked for there (RADV's compute family has four: FSR's three and this one).
+ 		const auto* compute_env = std::getenv("KYTY_UPLOAD_DMA_COMPUTE");
+ 		if (graphics.transfer_queue_family == static_cast<uint32_t>(-1) && compute_env != nullptr &&
+ 		    compute_env[0] == '1') {
+ 			for (uint32_t family = 0; family < count; family++) {
+ 				const auto flags = families[family].queueFlags;
+-				if (family != queue_family && family != g_fsr_queue_family && families[family].queueCount != 0 &&
++				const bool fsr_family = g_fsr_queue_count != 0 && g_fsr_queue_family != queue_family &&
++				                        family == g_fsr_queue_family;
++				if (fsr_family && families[family].queueCount < g_fsr_queue_count + 1) {
++					continue;
++				}
++				if (family != queue_family && families[family].queueCount != 0 &&
+ 				    (flags & vk::QueueFlagBits::eTransfer) && (flags & vk::QueueFlagBits::eCompute) &&
+ 				    !(flags & vk::QueueFlagBits::eGraphics)) {
+ 					graphics.transfer_queue_family = family;
+@@ -833,18 +841,21 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 			}
+ 		}
+ 	}
+-	uint32_t queue_create_count = 1;
+-	if (graphics.transfer_queue_family != static_cast<uint32_t>(-1)) {
++	uint32_t   queue_create_count = 1;
++	const bool fsr_separate       = g_fsr_queue_count != 0 && g_fsr_queue_family != queue_family;
++	const bool transfer_shared    = fsr_separate && graphics.transfer_queue_family == g_fsr_queue_family;
++	g_transfer_queue_index        = transfer_shared ? g_fsr_queue_count : 0u;
++	if (graphics.transfer_queue_family != static_cast<uint32_t>(-1) && !transfer_shared) {
+ 		auto& transfer            = queue_create_infos[queue_create_count++];
+ 		transfer.queueFamilyIndex = graphics.transfer_queue_family;
+ 		transfer.queueCount       = 1;
+ 		transfer.pQueuePriorities = queue_priorities.data();
+ 	}
+-	if (g_fsr_queue_count != 0 && g_fsr_queue_family != queue_family) {
+-		// A compute family: never the upload DMA family above (that one excludes it).
++	if (fsr_separate) {
++		// A compute family; with the upload DMA queue after FSR's when they share it.
+ 		auto& fsr_queues            = queue_create_infos[queue_create_count++];
+ 		fsr_queues.queueFamilyIndex = g_fsr_queue_family;
+-		fsr_queues.queueCount       = g_fsr_queue_count;
++		fsr_queues.queueCount       = g_fsr_queue_count + (transfer_shared ? 1u : 0u);
+ 		fsr_queues.pQueuePriorities = queue_priorities.data();
+ 	}
+ 	std::printf("Kyty upload DMA queue: %s (KYTY_UPLOAD_DMA)\n",
+@@ -2544,7 +2555,7 @@ void WindowContext::CreateVulkan() {
+ 		EXIT_IF(graphic_ctx.side_queue == nullptr);
+ 	}
+ 	if (graphic_ctx.transfer_queue_family != static_cast<uint32_t>(-1)) {
+-		graphic_ctx.device.getQueue(graphic_ctx.transfer_queue_family, 0,
++		graphic_ctx.device.getQueue(graphic_ctx.transfer_queue_family, g_transfer_queue_index,
+ 		                            &graphic_ctx.transfer_queue);
+ 		EXIT_IF(graphic_ctx.transfer_queue == nullptr);
+ 	}
+-- 
+2.0
+

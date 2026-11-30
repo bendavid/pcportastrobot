@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 29 Nov 2026 20:00:00 +0100
+Subject: [PATCH] linux: report PS5 Pro mode with ASTROHYBRID_PRO
+
+sceKernelIsTrinityMode returns 1 and sceKernelGetOperationMode mode 3 when
+ASTROHYBRID_PRO=1; AstroHybrid's GPU module checks the title's Pro support and
+serves sceAgcGetIsTrinityMode and libScePsml (PSSR).
+---
+diff --git a/core/libs/prx/libkernel/System/src/Process.cpp b/core/libs/prx/libkernel/System/src/Process.cpp
+index 1184e12a84..0a1611b3d5 100644
+--- a/core/libs/prx/libkernel/System/src/Process.cpp
++++ b/core/libs/prx/libkernel/System/src/Process.cpp
+@@ -1217,14 +1217,24 @@ int APS5_VABI getdtablesize_nid_postfix(void) {
+     return static_cast<int>(tableSize);
+ }
+ 
++// ASTROHYBRID_PRO=1: PS5 Pro (Trinity) mode. AstroHybrid's GPU module checks the title's Pro support
++// and serves sceAgcGetIsTrinityMode and libScePsml (PSSR); the kernel follows the same switch.
++static bool ProModeRequested() {
++    static const bool requested = [] {
++        const char* value = std::getenv("ASTROHYBRID_PRO");
++        return value != nullptr && value[0] == '1';
++    }();
++    return requested;
++}
++
+ int APS5_VABI sceKernelIsTrinityMode(void) {
+-    return 0;
++    return ProModeRequested() ? 1 : 0;
+ }
+ 
+ void APS5_VABI sceKernelGetOperationMode(int* mode, int* submode) {
+     if (!mode || !submode)
+         throw std::invalid_argument("sceKernelGetOperationMode: null output");
+-    *mode = 2;
++    *mode = ProModeRequested() ? 3 : 2;
+     *submode = 0;
+ }
+ 
+-- 
+2.0
+

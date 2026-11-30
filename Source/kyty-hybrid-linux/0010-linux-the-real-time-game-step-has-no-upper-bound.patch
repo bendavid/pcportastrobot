@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 29 Nov 2026 23:55:00 +0100
+Subject: [PATCH] linux: the real-time game step has no upper bound
+
+ASTROHYBRID_GAME_SPEED held the game's step at 1/120 s above 120 FPS. With
+no frame cap the title screen and menus render at 130-150 FPS, so they ran
+8-23% fast. The step now follows any rate above the 30 FPS floor.
+
+The measured rate is now the inverse of a moving average of present
+intervals (each counted up to 1/30 s) instead of a moving average of rates:
+game time is a sum of intervals, and a mean of rates reads high when frame
+times vary (the title screen ran 2-4% slow). The bounded intervals also keep a
+stall or two flips presented back to back from moving the step much, which
+the clamp used to cover.
+
+Game time vs real time (frames x step between snapshots): title screen at
+~130 FPS 0.986-1.000x (was 0.96-0.98x); Sky Garden, Pro mode, ~63 FPS
+0.97-0.99x.
+---
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+index 0a1a75c..35f7db9 100644
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -929,7 +929,8 @@ struct GameStep {
+ 	uint64_t* us    = nullptr;
+ 	bool      ready = false;
+ 	bool      dead  = false;
+-	double    ema   = 0.0;
++	double    ema   = 0.0; // measured frame rate: 1 / interval
++	double    interval = 0.0; // moving average of present intervals (s)
+ 	double    scale = 1.0;
+ 	uint64_t  last  = 0;
+ };
+@@ -942,7 +943,7 @@ std::atomic<bool> g_fixed_physics_step {false};
+ // present writes the measured frame rate there; ASTROHYBRID_GAME_SPEED_PERCENT (25..150, default 100)
+ // scales the result (90 = 10% slower). Every
+ // present writes the measured frame rate there (the limit itself when the cadence holds it), clamped
+-// to 20..120. ASTROHYBRID_GAME_STEP_ADDR overrides the address; the block is checked first.
++// to at least 30. ASTROHYBRID_GAME_STEP_ADDR overrides the address; the block is checked first.
+ void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t limit) {
+ 	static const bool enabled = [] {
+ 		const char* value = std::getenv("ASTROHYBRID_GAME_SPEED");
+@@ -982,8 +983,13 @@ void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t l
+ 		       static_cast<unsigned long long>(addr), *fps);
+ 	}
+ 	if (step.last != 0 && now > step.last) {
+-		const double rate = static_cast<double>(frequency) / static_cast<double>(now - step.last);
+-		step.ema          = step.ema == 0.0 ? rate : step.ema + (rate - step.ema) * 0.03;
++		// The average of present intervals, not of rates: game time is a sum of intervals, and a mean
++		// of rates reads high when frame times vary (the title screen ran 2-4% slow). Each interval
++		// counts for at most 1/30 s, the longest step, so a stall barely moves the average, and a
++		// near-zero one (flips presented back to back) cannot spike it, so the rate needs no ceiling.
++		const double interval = std::min(static_cast<double>(now - step.last) / static_cast<double>(frequency), 1.0 / 30.0);
++		step.interval = step.interval == 0.0 ? interval : step.interval + (interval - step.interval) * 0.03;
++		step.ema      = 1.0 / step.interval;
+ 	}
+ 	step.last = now;
+ 	if (step.ema == 0.0) {
+@@ -1003,7 +1009,9 @@ void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t l
+ 	}
+ 	// Cap max physics/gameplay dt at 1/30 s (min rate 30 Hz) so heavy laptop/FG drops to 20-28 FPS
+ 	// do not break spawners, disappearing bridges/scarecrows (#188, #227), or collision triggers.
+-	rate = std::clamp(rate, 30.0, 120.0) / step.scale;
++	// No upper bound (it was 120 FPS): uncapped, the title screen and menus render at 130-150 FPS
++	// and ran 8-23% fast with the step held at 1/120 s.
++	rate = std::max(rate, 30.0) / step.scale;
+ 	if (std::abs(rate - *step.fps) < 0.75) {
+ 		return;
+ 	}
+-- 
+2.0
+

@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 29 Nov 2026 23:45:00 +0100
+Subject: [PATCH] linux: pace no-sync AvPlayer video in real time
+ (ASTROHYBRID_VIDEO_PACING)
+
+In no-sync mode (sceAvPlayerSetAvSyncMode 1) GetVideoData hands out the next
+decoded frame on every call that it is not late for, so the video plays at the
+rate the game polls. Astro Bot polls its logo video
+(data/prein/video/ps_studio_armadillo.mp4, 510 frames at 59.94 fps, 8.5 s) once
+per rendered frame: at the 60 fps cap that matched, uncapped (~135 fps in the
+intro) it played in ~3.8 s, 2.25x, and below 60 fps it would play slowly.
+
+ASTROHYBRID_VIDEO_PACING=1 (default off, so the no-sync tests keep their
+behaviour) paces no-sync video by its timestamps on a clock of its own: the
+first frame of an epoch starts it (after the previous frame's duration across
+a seamless loop), later frames wait for their time and late ones are skipped.
+The clock follows pause, resume, speed and seeks; audio never moves it. With it
+the game polls the logo video for ~8.5 s at 135 fps.
+---
+diff --git a/core/libs/prx/libSceAvPlayer/src/Source.cpp b/core/libs/prx/libSceAvPlayer/src/Source.cpp
+index 452e4a88c8..ffc7d172cc 100644
+--- a/core/libs/prx/libSceAvPlayer/src/Source.cpp
++++ b/core/libs/prx/libSceAvPlayer/src/Source.cpp
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <optional>
+@@ -134,6 +135,19 @@ private:
+     AVIOContext* context = nullptr;
+ };
+ 
++// ASTROHYBRID_VIDEO_PACING=1 (default off): in no-sync mode (SetAvSyncMode 1) video frames follow
++// their own timestamps in real time, on a clock of their own that audio never moves, instead of one
++// frame per GetVideoData call. A game that polls once per rendered frame (Astro Bot's logo and
++// tutorial videos) otherwise plays them at its frame rate: 2.25x at 135 fps, slow motion below the
++// video's rate. Late frames are skipped so the video keeps real time when polled less often.
++bool NoSyncVideoPacing() {
++    static const bool enabled = [] {
++        const char* value = std::getenv("ASTROHYBRID_VIDEO_PACING");
++        return value != nullptr && value[0] == '1';
++    }();
++    return enabled;
++}
++
+ class Clock {
+ public:
+     double Now() const {
+@@ -359,6 +373,8 @@ public:
+             lastAudioTimestamp = 0.0;
+             reconciledAudioClock = false;
+             presentationClock.Reset(static_cast<double>(start));
++            videoClock.Reset(static_cast<double>(start));
++            pacedEpoch = 0;
+             for (auto* decoder : {&video, &audio}) {
+                 decoder->switchTo = -1;
+                 decoder->epoch = 1;
+@@ -399,12 +415,14 @@ public:
+         std::lock_guard lock(mutex);
+         paused = true;
+         presentationClock.Pause();
++        videoClock.Pause();
+     }
+ 
+     void Resume() override {
+         std::lock_guard lock(mutex);
+         paused = false;
+         presentationClock.Resume();
++        videoClock.Resume();
+     }
+ 
+     void Jump(std::uint64_t milliseconds) override {
+@@ -427,6 +445,7 @@ public:
+             const bool forwardAgain = speed < 0 && percent > 0;
+             speed = percent;
+             presentationClock.SetSpeed(percent);
++            videoClock.SetSpeed(percent);
+             if (percent != NormalSpeed) audioDriving = false;
+             if (forwardAgain && started && !reposition) reposition = Reposition{clockMillis(), false};
+         }
+@@ -587,7 +606,18 @@ private:
+             presentationClock.Rebase(static_cast<double>(front.info.timestamp));
+             clockEpoch = front.epoch;
+         }
+-        if (synced || audioDriving) {
++        if (!synced && speed == NormalSpeed && NoSyncVideoPacing()) {
++            // ASTROHYBRID_VIDEO_PACING: the first frame of an epoch starts the video clock (after the
++            // previous frame's duration across a seamless loop); later ones wait for their time.
++            if (front.epoch != pacedEpoch) {
++                if (front.seamless && presented && videoClock.Now() < static_cast<double>(lastPresented + frameDuration())) return false;
++                videoClock.Rebase(static_cast<double>(front.info.timestamp));
++                pacedEpoch = front.epoch;
++            }
++            const auto now = videoClock.Now();
++            if (static_cast<double>(front.info.timestamp) > now + static_cast<double>(frameDuration()) * 0.75) return false;
++            while (frames.size() > 1 && frames[1].epoch == frames.front().epoch && static_cast<double>(frames[1].info.timestamp) <= now) recycleFront(video);
++        } else if (synced || audioDriving) {
+             const auto now = presentationClock.Now();
+             const double syncTolerance = static_cast<double>(frameDuration()) * 0.75;
+             if (synced && static_cast<double>(front.info.timestamp) > now + syncTolerance) return false;
+@@ -1164,6 +1194,8 @@ private:
+     bool demuxEnded = false;
+     std::atomic_bool looping = false;
+     std::atomic<std::uint32_t> syncMode = SyncModeDefault;
++    Clock videoClock;            // ASTROHYBRID_VIDEO_PACING: no-sync video's own clock
++    std::uint64_t pacedEpoch = 0; // the epoch videoClock was started for
+     std::int32_t speed = NormalSpeed;
+     std::optional<Reposition> reposition;
+     std::uint32_t demuxVideoBytes = 0;
+-- 
+2.0
+

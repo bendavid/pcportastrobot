@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Mon, 30 Nov 2026 00:20:00 +0100
+Subject: [PATCH] linux: log the FidelityFX upscaler provider PSSR uses
+
+With the first PSSR context, print the upscaler versions FidelityFX offers on
+the device and the provider of the context (ffxQuery GET_VERSIONS /
+GET_PROVIDER_VERSION). RX 7900 XTX through ffx-vk-linux: "4.1.2, 3.1.6,
+2.3.4" and "4.1.2", the full INT8 network for this GPU family (0x91).
+---
+diff --git a/src/graphics/host_gpu/renderer/pssrUpscale.cpp b/src/graphics/host_gpu/renderer/pssrUpscale.cpp
+index 0ac87e9..313493a 100644
+--- a/src/graphics/host_gpu/renderer/pssrUpscale.cpp
++++ b/src/graphics/host_gpu/renderer/pssrUpscale.cpp
+@@ -9,6 +9,7 @@
+ #include <chrono>
+ #include <cmath>
+ #include <cstdio>
++#include <string>
+ #include <cstdlib>
+ #include <cstring>
+ #include <string_view>
+@@ -195,6 +196,34 @@ Context* Create(const GraphicContext& graphics, const Creation& creation) {
+ 		std::fflush(stdout);
+ 		return nullptr;
+ 	}
++	// Which upscaler the loader picked for this device (the first context only): the versions it
++	// offers, and the provider of the context just created.
++	static bool versions_logged = false;
++	if (!versions_logged && api.query != nullptr) {
++		versions_logged = true;
++		uint64_t                 count = 8;
++		uint64_t                 ids[8] {};
++		const char*              names[8] {};
++		ffxQueryDescGetVersions  versions {};
++		versions.header.type    = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
++		versions.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
++		versions.device         = &backend.deviceContext;
++		versions.outputCount    = &count;
++		versions.versionIds     = ids;
++		versions.versionNames   = names;
++		if (api.query(nullptr, &versions.header) == FFX_API_RETURN_OK) {
++			std::string list;
++			for (uint64_t i = 0; i < count && i < 8; ++i) {
++				list += (i != 0 ? ", " : "") + std::string(names[i] != nullptr ? names[i] : "?");
++			}
++			std::printf("PSSR: FidelityFX upscaler versions on this device: %s\n", list.c_str());
++		}
++		ffxQueryGetProviderVersion provider {};
++		provider.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
++		if (api.query(&ffx, &provider.header) == FFX_API_RETURN_OK && provider.versionName != nullptr) {
++			std::printf("PSSR: FidelityFX context provider: %s\n", provider.versionName);
++		}
++	}
+ 	std::printf("PSSR: FidelityFX context for up to %ux%u -> %ux%u%s%s%s\n", creation.max_width,
+ 	            creation.max_height, creation.output_width, creation.output_height,
+ 	            creation.jittered ? ", jittered motion vectors" : "",
+-- 
+2.0
+

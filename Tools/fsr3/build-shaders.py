@@ -88,11 +88,16 @@ KITS = {
         # ffx_frameinterpolation_callbacks_hlsl.h without defining it anywhere, so
         # those permutations fail to compile and used to be skipped. Skipping them
         # leaves -1 in the indirection table, which the provider indexes without a
-        # bounds check -- the same crash the upscaler had. The call sits in the
-        # jittered-motion-vector path and its obvious meaning is the current jitter,
-        # so it is defined as Jitter() and every key is built.
+        # bounds check -- the same crash the upscaler had, so every key is built.
+        # The call subtracts it from UV-space motion vectors, but the constants
+        # hold only this frame's jitter, in pixels (fJitter = jitterOffset): the
+        # previous frame's, needed for the difference, is not there. Jitter()
+        # (pixels taken as UV) displaced every vector by up to half the screen.
+        # Zero makes the jittered permutation read the vectors as they are: the
+        # jitter left in them is under one render pixel, which the interpolation's
+        # coarse vector fields do not resolve.
         "call_macros": {
-            "MotionVectorJitterCancellation()": "Jitter()",
+            "MotionVectorJitterCancellation()": "FfxFloat32x2(0.0f, 0.0f)",
         },
         # POPULATE_PERMUTATION_KEY writes this member name; the shader define is
         # spelled ..._JITTERED_....

@@ -23,7 +23,8 @@ FSR4 = ROOT / "Build" / "fsr4"
 FSR3 = ROOT / "Build" / "fsr3"
 
 FRESH = ("libc.prx", "libkernel.prx", "libScePad.prx")
-SHIMS = ("libSceAgc.prx", "libSceAgcDriver.prx", "libSceVideoOut.prx")
+# libScePsml_debug.prx: PS5 Pro PSSR, served by Kyty (libPsml.cpp, patch 0007).
+SHIMS = ("libSceAgc.prx", "libSceAgcDriver.prx", "libSceVideoOut.prx", "libScePsml_debug.prx")
 HOST = "libAstroHybridHost.prx"
 
 

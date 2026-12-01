@@ -1,0 +1,819 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Tue, 1 Dec 2026 18:00:00 +0100
+Subject: [PATCH] linux: Kyty frame pacer and VK_AMD_anti_lag; 1 ms input relay
+
+ASTROHYBRID_LOW_LATENCY gains a backend for any GPU, with frame
+generation too, and Kyty's own per-frame timing:
+
+- 1: NVIDIA's low-latency mode where the device has VK_NV_low_latency2
+  and frame generation is off (as before); otherwise Kyty's frame pacer.
+  The game reads its pad once per frame on its main thread, a few ms
+  after the render thread starts a frame, and that render thread then
+  spends most of the frame blocked on the pipeline behind it (Sky Garden,
+  Pro mode, 60 fps: 12 of 16.5 ms). A sleep before the frame start moves
+  that wait in front of the pad read. The pacer adapts the sleep so that
+  ASTROHYBRID_LOW_LATENCY_FRAMES (default 1.8) frames are in flight
+  (frame start -> present over the present interval): when the guest
+  becomes the bottleneck the interval grows and the sleep shrinks.
+- amd: VK_AMD_anti_lag (Anti-Lag 2 on Vulkan) instead. RADV (Mesa 26.3)
+  times only the GPU work between presents on the queues that present,
+  so it does not see the guest's or the command processor's share, and
+  with frame generation it times FSR's queue.
+- measure: timing only. Every mode prints "LowLatency 10s (...)": frame
+  start -> guest submission -> command-processor flip -> present.
+
+Sky Garden, Pro mode with FSR 4, RX 7900 XTX, headless, frame start ->
+present:
+- without the pacer: 41 ms (p95 52) at 60 fps;
+- VK_AMD_anti_lag: 38 ms;
+- the pacer: 29.6 ms (p95 33.6) at 60 fps;
+- with FSR frame generation: 42 -> 30.5 ms at 59 fps (its own hold-back
+  comes on top).
+A target of 1.6 frames cost frame rate; a fixed 12 ms sleep cost 8%.
+
+The input relay (thread "KytyPadRelay") polls Kyty's pad state every 1 ms
+instead of 4 (ASTROHYBRID_PAD_POLL_MS, 1-16). That is 0.5 ms average delay
+instead of 2, at 0.23% of a core instead of 0.08%.
+---
+ .../presentation/window/lowLatency.cpp        | 428 +++++++++++++++---
+ src/graphics/presentation/window/lowLatency.h |  32 +-
+ .../presentation/window/vulkanWindow.cpp      |  40 +-
+ src/hybrid/kytyGpuBridge.cpp                  |  21 +-
+ 4 files changed, 448 insertions(+), 73 deletions(-)
+
+diff --git a/src/graphics/presentation/window/lowLatency.cpp b/src/graphics/presentation/window/lowLatency.cpp
+index eacd64fa..4cc97ac4 100644
+--- a/src/graphics/presentation/window/lowLatency.cpp
++++ b/src/graphics/presentation/window/lowLatency.cpp
+@@ -3,11 +3,14 @@
+ #include "graphics/host_gpu/renderer/frameGen.h"
+ #include "graphics/host_gpu/vulkanCommon.h"
+ 
++#include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <ctime>
+ #include <mutex>
+ #include <vector>
+ 
+@@ -16,17 +19,19 @@ namespace Libs::Graphics::LowLatency {
+ namespace {
+ 
+ struct State {
+-	std::atomic<bool>          enabled {false};
+-	VkDevice                   device = VK_NULL_HANDLE;
++	std::atomic<bool>           enabled {false};
++	Extensions                  backend        = Extensions::None;
++	VkDevice                    device         = VK_NULL_HANDLE;
+ 	PFN_vkSetLatencySleepModeNV set_sleep_mode = nullptr;
+ 	PFN_vkLatencySleepNV        sleep          = nullptr;
+ 	PFN_vkSetLatencyMarkerNV    marker         = nullptr;
+ 	PFN_vkGetLatencyTimingsNV   timings        = nullptr;
++	PFN_vkAntiLagUpdateAMD      anti_lag       = nullptr;
+ 	VkSemaphore                 semaphore      = VK_NULL_HANDLE;
+ 	std::atomic<uint64_t>       semaphore_value {0};
+ 	std::mutex                  mutex; // the swapchain's calls (externally synchronized)
+ 	VkSwapchainKHR              swapchain = VK_NULL_HANDLE;
+-	bool                        sleep_on  = false; // mode 1: the driver's sleep is called
++	bool                        sleep_on  = false; // the driver's sleep is called (NVIDIA, AMD)
+ 	VkSwapchainLatencyCreateInfoNV create_info {};
+ 	// Guest frames: flips set since the last accounted submission; frames ended.
+ 	std::atomic<uint64_t> flips_set {0};
+@@ -42,6 +47,34 @@ struct State {
+ 	std::atomic<uint64_t> sleep_us {0};
+ 	std::atomic<uint64_t> sleep_timeouts {0};
+ 	std::atomic<uint64_t> presents_with_id {0};
++	// Kyty's own timing (any backend, with frame generation too), by frame number modulo the ring:
++	// when the frame started (after the previous one's sleep), when the guest submitted its last
++	// work (its flip), and when the command processor reserved that flip.
++	struct FrameTimes {
++		std::atomic<uint64_t> frame {0};
++		std::atomic<int64_t>  start_ns {0};
++		std::atomic<int64_t>  submit_ns {0};
++		std::atomic<int64_t>  flip_ns {0};
++	};
++	std::array<FrameTimes, 64> times;
++	// The frame pacer (Pace): the sleep before each frame starts, set by the presenter.
++	std::atomic<int64_t> pace_sleep_ns {0};
++	// Presenter thread only.
++	int64_t               pace_last_present_ns    = 0;
++	uint64_t              pace_last_present_frame = 0;
++	double                pace_latency_ns         = 0; // frame start -> present (average)
++	double                pace_period_ns          = 0; // present interval (average)
++	double                pace_ns                 = 0;
++	uint64_t              last_timed_present      = 0;
++	int64_t               timing_report_ns        = 0;
++	int64_t               present_begin_ns        = 0;
++	std::vector<uint32_t> start_to_present_us;
++	uint64_t              start_to_submit_us = 0;
++	uint64_t              start_to_flip_us   = 0;
++	uint64_t              flip_to_present_us = 0;
++	uint64_t              flip_samples       = 0;
++	uint64_t              present_call_us    = 0;
++	uint64_t              present_calls      = 0;
+ };
+ 
+ State& Get() {
+@@ -55,8 +88,50 @@ int64_t NowNs() {
+ 	    .count();
+ }
+ 
++enum class Mode { Off, On, Amd, Measure };
++
++Mode GetMode() {
++	static const Mode mode = [] {
++		const char* value = std::getenv("ASTROHYBRID_LOW_LATENCY");
++		if (value == nullptr) {
++			return Mode::Off;
++		}
++		if (std::strcmp(value, "1") == 0) {
++			return Mode::On;
++		}
++		if (std::strcmp(value, "amd") == 0) {
++			return Mode::Amd;
++		}
++		return std::strcmp(value, "measure") == 0 ? Mode::Measure : Mode::Off;
++	}();
++	return mode;
++}
++
++// Frames in flight the pacer keeps (ASTROHYBRID_LOW_LATENCY_FRAMES, default 1.8).
++double PaceFrames() {
++	static const double frames = [] {
++		const char*  value  = std::getenv("ASTROHYBRID_LOW_LATENCY_FRAMES");
++		const double parsed = value != nullptr ? std::atof(value) : 0.0;
++		return parsed >= 1.0 && parsed <= 4.0 ? parsed : 1.8;
++	}();
++	return frames;
++}
++
++bool AmdReady(const State& s) {
++	return s.backend == Extensions::AmdAntiLag && s.enabled.load(std::memory_order_acquire);
++}
++
++bool NvReady(const State& s) {
++	return s.backend == Extensions::NvLowLatency2 && s.enabled.load(std::memory_order_acquire);
++}
++
++// The pacer runs when low latency is on and NVIDIA's low-latency mode does not.
++bool PaceOn(const State& s) {
++	return GetMode() == Mode::On && !NvReady(s);
++}
++
+ void MarkLocked(State& s, uint64_t frame, VkLatencyMarkerNV marker) {
+-	if (s.swapchain == VK_NULL_HANDLE || frame == 0) {
++	if (s.backend != Extensions::NvLowLatency2 || s.swapchain == VK_NULL_HANDLE || frame == 0) {
+ 		return;
+ 	}
+ 	VkSetLatencyMarkerInfoNV info {};
+@@ -72,13 +147,183 @@ void Mark(uint64_t frame, VkLatencyMarkerNV marker) {
+ 	MarkLocked(s, frame, marker);
+ }
+ 
+-// The end of guest frame `frame`: its marker, the driver's sleep, the next frame's start.
+-void EndGuestFrame(uint64_t frame) {
+-	auto& s = Get();
+-	if (FrameGen::Active()) {
+-		FrameGen::GuestFrameEnd(frame);
++// VK_AMD_anti_lag: INPUT before frame `frame` starts (where RADV sleeps), PRESENT before its present.
++void AntiLagUpdate(State& s, VkAntiLagStageAMD stage, uint64_t frame) {
++	VkAntiLagPresentationInfoAMD info {};
++	info.sType      = VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD;
++	info.stage      = stage;
++	info.frameIndex = frame;
++	VkAntiLagDataAMD data {};
++	data.sType             = VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD;
++	data.mode              = VK_ANTI_LAG_MODE_ON_AMD;
++	data.maxFPS            = 0;
++	data.pPresentationInfo = &info;
++	s.anti_lag(s.device, &data);
++}
++
++void NoteFrameStart(State& s, uint64_t frame) {
++	auto& t = s.times[frame % s.times.size()];
++	t.frame.store(0, std::memory_order_relaxed);
++	t.start_ns.store(NowNs(), std::memory_order_relaxed);
++	t.submit_ns.store(0, std::memory_order_relaxed);
++	t.flip_ns.store(0, std::memory_order_relaxed);
++	t.frame.store(frame, std::memory_order_release);
++}
++
++void NoteSubmit(State& s, uint64_t frame) {
++	auto& t = s.times[frame % s.times.size()];
++	if (t.frame.load(std::memory_order_acquire) == frame) {
++		t.submit_ns.store(NowNs(), std::memory_order_relaxed);
++	}
++}
++
++void NoteFlip(State& s, uint64_t frame) {
++	auto& t = s.times[frame % s.times.size()];
++	if (t.frame.load(std::memory_order_acquire) == frame) {
++		t.flip_ns.store(NowNs(), std::memory_order_relaxed);
++	}
++}
++
++// Kyty's frame pacer (ASTROHYBRID_LOW_LATENCY=1 without NVIDIA's low-latency mode; any GPU, frame
++// generation too). The game reads the pad once per frame on its main thread, a few ms after its
++// render thread starts a frame (Kyty's frame start: after the render thread submitted the previous
++// frame's flip). That render thread then spends much of the frame blocked on the pipeline behind
++// it (Sky Garden, Pro mode, 60 fps: 12 of 16.5 ms), so the frame waits in the pipeline after the pad
++// was read. A sleep before the frame start moves that wait in front of the pad read: with a fixed
++// 6 ms sleep, frame start -> present fell from 41 to 31 ms at the same 60 fps; 12 ms cost 8% of the
++// frame rate. The pacer adapts the sleep so that frames in flight (frame start -> present over the
++// present interval) stay at PaceFrames(): once the guest becomes the bottleneck the interval grows,
++// the target with it, and the sleep shrinks again.
++void Pace(State& s, uint64_t frame, int64_t latency_ns, int64_t now) {
++	const bool consecutive = frame == s.pace_last_present_frame + 1 && s.pace_last_present_ns != 0;
++	const auto period      = now - s.pace_last_present_ns;
++	s.pace_last_present_frame = frame;
++	s.pace_last_present_ns    = now;
++	if (!consecutive || period <= 0 || period > 200'000'000) {
++		return;
++	}
++	constexpr double alpha = 0.1;
++	if (s.pace_period_ns == 0) {
++		s.pace_period_ns  = static_cast<double>(period);
++		s.pace_latency_ns = static_cast<double>(latency_ns);
++	}
++	s.pace_period_ns += alpha * (static_cast<double>(period) - s.pace_period_ns);
++	s.pace_latency_ns += alpha * (static_cast<double>(latency_ns) - s.pace_latency_ns);
++	// Integral control (the latency falls about 1:1 with the sleep while there is slack), at most
++	// 60% of a frame and 20 ms.
++	constexpr double gain  = 0.05;
++	const double     error = s.pace_latency_ns - PaceFrames() * s.pace_period_ns;
++	s.pace_ns = std::clamp(s.pace_ns + gain * error, 0.0, std::min(0.6 * s.pace_period_ns, 20'000'000.0));
++	s.pace_sleep_ns.store(static_cast<int64_t>(s.pace_ns), std::memory_order_relaxed);
++}
++
++// Presenter: frame `frame` (0: a repeat without a new frame) is being presented.
++void NotePresent(State& s, uint64_t frame) {
++	s.present_begin_ns = NowNs();
++	if (frame == 0 || frame <= s.last_timed_present) {
++		return;
++	}
++	s.last_timed_present = frame;
++	if (AmdReady(s) && s.sleep_on) {
++		AntiLagUpdate(s, VK_ANTI_LAG_STAGE_PRESENT_AMD, frame);
++	}
++	const auto& t = s.times[frame % s.times.size()];
++	if (t.frame.load(std::memory_order_acquire) != frame) {
++		return;
++	}
++	const auto start  = t.start_ns.load(std::memory_order_relaxed);
++	const auto submit = t.submit_ns.load(std::memory_order_relaxed);
++	const auto flip   = t.flip_ns.load(std::memory_order_relaxed);
++	const auto now    = s.present_begin_ns;
++	if (start == 0 || now < start) {
++		return;
++	}
++	s.start_to_present_us.push_back(static_cast<uint32_t>((now - start) / 1000));
++	if (PaceOn(s)) {
++		Pace(s, frame, now - start, now);
++	}
++	if (flip >= start && now >= flip && submit >= start && flip >= submit) {
++		s.start_to_submit_us += static_cast<uint64_t>((submit - start) / 1000);
++		s.start_to_flip_us += static_cast<uint64_t>((flip - start) / 1000);
++		s.flip_to_present_us += static_cast<uint64_t>((now - flip) / 1000);
++		s.flip_samples++;
++	}
++}
++
++// Presenter: Kyty's timing every 10 s.
++void TimingReport(State& s) {
++	const auto now = NowNs();
++	if (s.timing_report_ns == 0) {
++		s.timing_report_ns = now;
++		return;
++	}
++	if (now - s.timing_report_ns < 10'000'000'000LL) {
+ 		return;
+ 	}
++	s.timing_report_ns = now;
++	auto&  v   = s.start_to_present_us;
++	double avg = 0, median = 0, p95 = 0, max = 0;
++	if (!v.empty()) {
++		std::sort(v.begin(), v.end());
++		uint64_t sum = 0;
++		for (const auto us: v) {
++			sum += us;
++		}
++		avg    = static_cast<double>(sum) / static_cast<double>(v.size()) / 1000.0;
++		median = v[v.size() / 2] / 1000.0;
++		p95    = v[std::min(v.size() - 1, v.size() * 95 / 100)] / 1000.0;
++		max    = v.back() / 1000.0;
++	}
++	char backend[96] = "measuring";
++	if (s.backend == Extensions::AmdAntiLag) {
++		std::snprintf(backend, sizeof(backend), "%s", s.sleep_on ? "AMD anti-lag on" : "AMD anti-lag off, measuring");
++	} else if (s.backend == Extensions::NvLowLatency2) {
++		std::snprintf(backend, sizeof(backend), "%s",
++		              s.sleep_on ? "NVIDIA low latency on" : "NVIDIA low latency off, measuring");
++	} else if (PaceOn(s)) {
++		std::snprintf(backend, sizeof(backend), "Kyty pacer, %.1f frames in flight", PaceFrames());
++	}
++	// The NVIDIA report (Report) takes its own sleep counts.
++	uint64_t sleeps = 0, sleep_us = 0;
++	if (s.backend != Extensions::NvLowLatency2) {
++		sleeps   = s.sleeps.exchange(0, std::memory_order_relaxed);
++		sleep_us = s.sleep_us.exchange(0, std::memory_order_relaxed);
++	}
++	const double flips = static_cast<double>(s.flip_samples == 0 ? 1 : s.flip_samples);
++	std::printf("LowLatency 10s (%s%s): %zu frames; frame start -> present avg %.1f ms, median %.1f, p95 %.1f, "
++	            "max %.1f; of it start -> guest submit %.1f ms, -> CP flip %.1f ms, CP flip -> present %.1f ms "
++	            "(%llu frames); present call %.2f ms; sleeps %llu, avg %.2f ms\n",
++	            backend, FrameGen::Active() ? "; frame generation, its hold-back not included" : "", v.size(), avg,
++	            median, p95, max, static_cast<double>(s.start_to_submit_us) / flips / 1000.0,
++	            static_cast<double>(s.start_to_flip_us - s.start_to_submit_us) / flips / 1000.0,
++	            static_cast<double>(s.flip_to_present_us) / flips / 1000.0,
++	            static_cast<unsigned long long>(s.flip_samples),
++	            s.present_calls == 0
++	                ? 0.0
++	                : static_cast<double>(s.present_call_us) / static_cast<double>(s.present_calls) / 1000.0,
++	            static_cast<unsigned long long>(sleeps),
++	            sleeps == 0 ? 0.0 : static_cast<double>(sleep_us) / static_cast<double>(sleeps) / 1000.0);
++	std::fflush(stdout);
++	v.clear();
++	s.start_to_submit_us = 0;
++	s.start_to_flip_us   = 0;
++	s.flip_to_present_us = 0;
++	s.flip_samples       = 0;
++	s.present_call_us    = 0;
++	s.present_calls      = 0;
++}
++
++void EndPresentTiming(State& s) {
++	if (s.present_begin_ns != 0) {
++		s.present_call_us += static_cast<uint64_t>((NowNs() - s.present_begin_ns) / 1000);
++		s.present_calls++;
++		s.present_begin_ns = 0;
++	}
++	TimingReport(s);
++}
++
++// NVIDIA: the end-of-frame marker, the driver's sleep, the next frame's start marker.
++void EndGuestFrameNv(State& s, uint64_t frame) {
+ 	Mark(frame, VK_LATENCY_MARKER_SIMULATION_END_NV);
+ 	uint64_t value = 0;
+ 	{
+@@ -114,6 +359,43 @@ void EndGuestFrame(uint64_t frame) {
+ 	Mark(frame + 1, VK_LATENCY_MARKER_SIMULATION_START_NV);
+ }
+ 
++// The end of guest frame `frame` (guest render thread): the sleep before the next frame, its start.
++void EndGuestFrame(uint64_t frame) {
++	auto&      s     = Get();
++	const bool timed = GetMode() != Mode::Off;
++	if (timed) {
++		NoteSubmit(s, frame);
++	}
++	if (AmdReady(s)) {
++		// With frame generation too.
++		if (FrameGen::Active()) {
++			FrameGen::GuestFrameEnd(frame);
++		}
++		if (s.sleep_on) {
++			const auto start = NowNs();
++			AntiLagUpdate(s, VK_ANTI_LAG_STAGE_INPUT_AMD, frame + 1);
++			s.sleeps.fetch_add(1, std::memory_order_relaxed);
++			s.sleep_us.fetch_add(static_cast<uint64_t>((NowNs() - start) / 1000), std::memory_order_relaxed);
++		}
++	} else if (FrameGen::Active()) {
++		FrameGen::GuestFrameEnd(frame);
++	} else {
++		EndGuestFrameNv(s, frame);
++	}
++	if (PaceOn(s)) {
++		if (const auto pace = s.pace_sleep_ns.load(std::memory_order_relaxed); pace > 0) {
++			const auto     start = NowNs();
++			const timespec ts {static_cast<time_t>(pace / 1'000'000'000), static_cast<long>(pace % 1'000'000'000)};
++			nanosleep(&ts, nullptr);
++			s.sleeps.fetch_add(1, std::memory_order_relaxed);
++			s.sleep_us.fetch_add(static_cast<uint64_t>((NowNs() - start) / 1000), std::memory_order_relaxed);
++		}
++	}
++	if (timed) {
++		NoteFrameStart(s, frame + 1);
++	}
++}
++
+ void Report(State& s) {
+ 	// Called with s.mutex held, from the presenter.
+ 	const auto now = NowNs();
+@@ -181,47 +463,63 @@ void Report(State& s) {
+ 
+ } // namespace
+ 
+-// 0 off, 1 on, 2 measure (markers and driver reports, low-latency mode off).
+-static int Mode() {
+-	static const int mode = [] {
+-		const char* value = std::getenv("ASTROHYBRID_LOW_LATENCY");
+-		if (value == nullptr) {
+-			return 0;
+-		}
+-		if (std::strcmp(value, "1") == 0) {
+-			return 1;
+-		}
+-		return std::strcmp(value, "measure") == 0 ? 2 : 0;
+-	}();
+-	return mode;
+-}
+-
+ bool Requested() {
+-	return Mode() != 0;
++	return GetMode() != Mode::Off;
+ }
+ 
+-bool WantExtensions(bool has_low_latency2, bool has_present_id) {
+-	if (!Requested()) {
+-		return false;
++Extensions WantExtensions(bool has_low_latency2, bool has_present_id, bool has_anti_lag) {
++	const auto mode = GetMode();
++	if (mode == Mode::Off) {
++		return Extensions::None;
+ 	}
+-	if (FrameGen::Requested()) {
+-		std::printf("LowLatency: frame generation takes over the frame markers (DLSS-G: Streamline's Reflex; "
+-		            "FSR: none)\n");
+-		return false;
++	if (mode == Mode::Amd) {
++		if (has_anti_lag) {
++			if (FrameGen::Requested()) {
++				std::printf("LowLatency: VK_AMD_anti_lag with frame generation: RADV paces by the queues that "
++				            "present, here FSR's\n");
++			}
++			return Extensions::AmdAntiLag;
++		}
++		std::printf("LowLatency: VK_AMD_anti_lag requested but unavailable: Kyty's timing only\n");
++		return Extensions::None;
++	}
++	// On and measure: NVIDIA's low-latency mode where the device has it and frame generation is off.
++	if (has_low_latency2 && has_present_id) {
++		if (FrameGen::Requested()) {
++			std::printf("LowLatency: frame generation takes over NVIDIA's frame markers (DLSS-G: Streamline's "
++			            "Reflex)\n");
++		} else {
++			return Extensions::NvLowLatency2;
++		}
+ 	}
+-	if (!has_low_latency2 || !has_present_id) {
+-		std::printf("LowLatency: requested but unavailable (VK_NV_low_latency2 %d, VK_KHR_present_id "
+-		            "%d): off\n",
+-		            has_low_latency2 ? 1 : 0, has_present_id ? 1 : 0);
+-		return false;
++	if (mode == Mode::On) {
++		std::printf("LowLatency: Kyty's frame pacer, %.1f frames in flight (ASTROHYBRID_LOW_LATENCY_FRAMES)\n",
++		            PaceFrames());
+ 	}
+-	return true;
++	return Extensions::None;
+ }
+ 
+-void OnDeviceCreated(VkDevice device) {
++void OnDeviceCreated(VkDevice device, Extensions enabled) {
+ 	auto& s = Get();
+ 	const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
+-	s.device         = device;
++	s.device = device;
++	if (enabled == Extensions::AmdAntiLag) {
++		s.anti_lag = reinterpret_cast<PFN_vkAntiLagUpdateAMD>(get(device, "vkAntiLagUpdateAMD"));
++		if (s.anti_lag == nullptr) {
++			std::printf("LowLatency: vkAntiLagUpdateAMD missing: Kyty's timing only\n");
++			std::fflush(stdout);
++			return;
++		}
++		s.backend  = Extensions::AmdAntiLag;
++		s.sleep_on = GetMode() == Mode::Amd;
++		s.enabled.store(true, std::memory_order_release);
++		std::printf("LowLatency: VK_AMD_anti_lag enabled on the device\n");
++		std::fflush(stdout);
++		return;
++	}
++	if (enabled != Extensions::NvLowLatency2) {
++		return;
++	}
+ 	s.set_sleep_mode = reinterpret_cast<PFN_vkSetLatencySleepModeNV>(get(device, "vkSetLatencySleepModeNV"));
+ 	s.sleep          = reinterpret_cast<PFN_vkLatencySleepNV>(get(device, "vkLatencySleepNV"));
+ 	s.marker         = reinterpret_cast<PFN_vkSetLatencyMarkerNV>(get(device, "vkSetLatencyMarkerNV"));
+@@ -245,6 +543,7 @@ void OnDeviceCreated(VkDevice device) {
+ 	}
+ 	s.create_info.sType             = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV;
+ 	s.create_info.latencyModeEnable = VK_TRUE;
++	s.backend                       = Extensions::NvLowLatency2;
+ 	s.enabled.store(true, std::memory_order_release);
+ 	std::printf("LowLatency: VK_NV_low_latency2 enabled on the device\n");
+ 	std::fflush(stdout);
+@@ -256,7 +555,7 @@ bool Enabled() {
+ 
+ const void* SwapchainCreateNext(const void* next) {
+ 	auto& s = Get();
+-	if (!Enabled()) {
++	if (!NvReady(s)) {
+ 		return next;
+ 	}
+ 	s.create_info.pNext = next;
+@@ -265,28 +564,28 @@ const void* SwapchainCreateNext(const void* next) {
+ 
+ void OnSwapchainCreated(VkSwapchainKHR swapchain) {
+ 	auto& s = Get();
+-	if (!Enabled()) {
++	if (!NvReady(s)) {
+ 		return;
+ 	}
++	const bool                  on = GetMode() == Mode::On;
+ 	std::lock_guard<std::mutex> lock(s.mutex);
+-	VkLatencySleepModeInfoNV mode {};
++	VkLatencySleepModeInfoNV    mode {};
+ 	mode.sType             = VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV;
+-	mode.lowLatencyMode    = Mode() == 1 ? VK_TRUE : VK_FALSE;
+-	mode.lowLatencyBoost   = Mode() == 1 ? VK_TRUE : VK_FALSE;
++	mode.lowLatencyMode    = on ? VK_TRUE : VK_FALSE;
++	mode.lowLatencyBoost   = on ? VK_TRUE : VK_FALSE;
+ 	mode.minimumIntervalUs = 0;
+ 	const auto result = s.set_sleep_mode(s.device, swapchain, &mode);
+-	std::printf("LowLatency: swapchain sleep mode %s -> %s\n",
+-	            Mode() == 1 ? "on (boost)" : "off (measure only)",
++	std::printf("LowLatency: swapchain sleep mode %s -> %s\n", on ? "on (boost)" : "off (measure only)",
+ 	            result == VK_SUCCESS ? "ok" : "failed");
+ 	std::fflush(stdout);
+ 	s.swapchain       = result == VK_SUCCESS ? swapchain : VK_NULL_HANDLE;
+-	s.sleep_on        = Mode() == 1;
++	s.sleep_on        = on;
+ 	s.last_present_id = 0;
+ }
+ 
+ void OnSwapchainDestroyed(VkSwapchainKHR swapchain) {
+ 	auto& s = Get();
+-	if (!Enabled()) {
++	if (!NvReady(s)) {
+ 		return;
+ 	}
+ 	std::lock_guard<std::mutex> lock(s.mutex);
+@@ -297,7 +596,7 @@ void OnSwapchainDestroyed(VkSwapchainKHR swapchain) {
+ 
+ namespace {
+ bool Counting() {
+-	return Enabled() || FrameGen::Active();
++	return Requested() || FrameGen::Active();
+ }
+ } // namespace
+ 
+@@ -355,6 +654,9 @@ uint64_t OnGpuFlipReserved() {
+ 	}
+ 	auto&      s     = Get();
+ 	const auto frame = s.gpu_frame.fetch_add(1, std::memory_order_acq_rel) + 1;
++	if (Requested()) {
++		NoteFlip(s, frame);
++	}
+ 	if (FrameGen::Active()) {
+ 		FrameGen::RenderSubmitted(frame);
+ 		return frame;
+@@ -376,23 +678,32 @@ void SetNextPresentFrame(uint64_t frame) {
+ }
+ 
+ uint64_t BeginPresent(VkSwapchainKHR swapchain) {
++	auto& s = Get();
+ 	if (FrameGen::Active()) {
+-		auto& s              = Get();
+ 		t_frame_gen_present  = s.next_present_frame;
+ 		s.next_present_frame = 0;
++		if (Requested()) {
++			NotePresent(s, t_frame_gen_present);
++		}
+ 		FrameGen::PresentStart(t_frame_gen_present);
+ 		return 0;
+ 	}
+-	if (!Enabled()) {
++	if (!NvReady(s)) {
++		// The pacer, AMD anti-lag or timing only: no present ID.
++		if (Requested()) {
++			const auto frame     = s.next_present_frame;
++			s.next_present_frame = 0;
++			NotePresent(s, frame);
++		}
+ 		return 0;
+ 	}
+-	auto& s = Get();
+ 	s.mutex.lock();
+ 	if (s.swapchain != swapchain) {
+ 		return 0;
+ 	}
+ 	const auto frame     = s.next_present_frame;
+ 	s.next_present_frame = 0;
++	NotePresent(s, frame);
+ 	if (frame == 0 || frame <= s.last_present_id) {
+ 		return 0;
+ 	}
+@@ -403,19 +714,26 @@ uint64_t BeginPresent(VkSwapchainKHR swapchain) {
+ }
+ 
+ void EndPresent(VkSwapchainKHR swapchain, uint64_t present_id) {
++	auto& s = Get();
+ 	if (FrameGen::Active()) {
+ 		FrameGen::PresentEnd(t_frame_gen_present);
+ 		t_frame_gen_present = 0;
++		if (Requested()) {
++			EndPresentTiming(s);
++		}
+ 		return;
+ 	}
+-	if (!Enabled()) {
++	if (!NvReady(s)) {
++		if (Requested()) {
++			EndPresentTiming(s);
++		}
+ 		return;
+ 	}
+-	auto& s = Get();
+ 	if (s.swapchain == swapchain) {
+ 		MarkLocked(s, present_id, VK_LATENCY_MARKER_PRESENT_END_NV);
+ 		Report(s);
+ 	}
++	EndPresentTiming(s);
+ 	s.mutex.unlock();
+ }
+ 
+diff --git a/src/graphics/presentation/window/lowLatency.h b/src/graphics/presentation/window/lowLatency.h
+index c30fd2b8..b7b2c7cf 100644
+--- a/src/graphics/presentation/window/lowLatency.h
++++ b/src/graphics/presentation/window/lowLatency.h
+@@ -5,11 +5,24 @@
+ 
+ #include <vulkan/vulkan_core.h>
+ 
+-// ASTROHYBRID_LOW_LATENCY=1 (default 0; "measure": markers and driver reports with the
+-// low-latency mode and its sleep off, for comparison): NVIDIA low-latency mode through VK_NV_low_latency2 (the
+-// Vulkan side of Reflex), driven by Kyty itself. Enabled only when the device reports both
+-// VK_NV_low_latency2 and VK_KHR_present_id with its presentId feature; otherwise the switch is
+-// ignored and logged as unavailable.
++// ASTROHYBRID_LOW_LATENCY, driven by Kyty itself:
++//  - 1: NVIDIA's low-latency mode through VK_NV_low_latency2 (the Vulkan side of Reflex) where the
++//    device has it and VK_KHR_present_id with its presentId feature, and frame generation is off;
++//    otherwise Kyty's frame pacer (any GPU, frame generation too): a sleep before each guest frame,
++//    adapted so that ASTROHYBRID_LOW_LATENCY_FRAMES (default 1.8) frames are in flight from the
++//    frame's start to its present (lowLatency.cpp Pace). Sky Garden, Pro mode, RX 7900 XTX, frame
++//    start -> present 41 -> 29 ms at the same 60-62 fps; with FSR frame generation 42 -> 31 ms
++//    (58-59 fps, before its own hold-back).
++//  - amd: AMD's VK_AMD_anti_lag (the Vulkan side of Anti-Lag 2) instead of the pacer. RADV (Mesa
++//    26.3, radv_anti_lag.c on vk_frame_pacer) sleeps in the INPUT call so that a frame starts one
++//    measured GPU frame after the previous one, plus the queuing delay it saw; its frames are the
++//    submissions between two vkQueuePresentKHR calls, timed only on queues that present (with
++//    frame generation, FSR's), and it ignores the PRESENT call and the frame index. It does not see
++//    the guest's or the command processor's share: 41 -> 38 ms in the same test, nothing more on
++//    top of the pacer.
++//  - measure: markers, NVIDIA's driver reports and Kyty's timing, nothing slept.
++// Kyty times each frame in every mode and prints "LowLatency 10s (...)": frame start -> guest
++// submission -> the command processor's flip -> present.
+ //
+ // Frames are numbered by guest flips, in the order the guest issues them:
+ //  - guest render thread: a DCB submission that carries a flip packet (AgcDcbSetFlip since the
+@@ -30,10 +43,11 @@ namespace Libs::Graphics::LowLatency {
+ 
+ // The environment switch (read once).
+ [[nodiscard]] bool Requested();
+-// Device creation: whether to add the two extensions (both present in `available`).
+-[[nodiscard]] bool WantExtensions(bool has_low_latency2, bool has_present_id);
+-// After vkCreateDevice with them and presentId enabled.
+-void OnDeviceCreated(VkDevice device);
++// Device creation: which extensions to add (from what the device offers).
++enum class Extensions { None, NvLowLatency2, AmdAntiLag };
++[[nodiscard]] Extensions WantExtensions(bool has_low_latency2, bool has_present_id, bool has_anti_lag);
++// After vkCreateDevice with them (NVIDIA: and presentId; AMD: and the antiLag feature).
++void OnDeviceCreated(VkDevice device, Extensions enabled);
+ [[nodiscard]] bool Enabled();
+ // Swapchain creation: the pNext to chain into VkSwapchainCreateInfoKHR (nullptr when disabled).
+ [[nodiscard]] const void* SwapchainCreateNext(const void* next);
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index f2739d1c..8fb0b95b 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -705,6 +705,8 @@ static uint32_t        g_fsr_first_queue = 0;
+ static uint32_t        g_fsr_queue_count = 0;
+ // The upload DMA queue's index in its family: after FSR FG's queues when it shares their family.
+ static uint32_t        g_transfer_queue_index = 0;
++// VK_AMD_anti_lag's antiLag feature was enabled on the device (ASTROHYBRID_LOW_LATENCY).
++static bool            g_anti_lag_enabled = false;
+ static GraphicContext* g_fsr_graphics    = nullptr;
+ // The family FSR's queues come from: the graphics family, or (when it has too few queues, as on
+ // Intel Arc with one graphics queue) a compute family that can present to the window
+@@ -1659,6 +1661,23 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 		present_id.pNext     = const_cast<void*>(create_info.pNext);
+ 		create_info.pNext    = &present_id;
+ 	}
++	// ASTROHYBRID_LOW_LATENCY with VK_AMD_anti_lag (lowLatency.h): vkAntiLagUpdateAMD needs the feature.
++	vk::PhysicalDeviceAntiLagFeaturesAMD anti_lag {};
++	g_anti_lag_enabled = false;
++	if (HasExtension(device_extensions, VK_AMD_ANTI_LAG_EXTENSION_NAME)) {
++		vk::PhysicalDeviceAntiLagFeaturesAMD supported_anti_lag {};
++		vk::PhysicalDeviceFeatures2          query {};
++		query.pNext = &supported_anti_lag;
++		physical_device.getFeatures2(&query);
++		if (supported_anti_lag.antiLag == VK_TRUE) {
++			anti_lag.antiLag   = VK_TRUE;
++			anti_lag.pNext     = const_cast<void*>(create_info.pNext);
++			create_info.pNext  = &anti_lag;
++			g_anti_lag_enabled = true;
++		} else {
++			std::printf("LowLatency: VK_AMD_anti_lag without its antiLag feature: Kyty's timing only\n");
++		}
++	}
+ 	// RADV (Mesa 26.3) compiles a PS epilog for a depth-writing fragment shader whenever depth test
+ 	// enable is dynamic (core since Vulkan 1.3), but creates its epilog cache only when the device
+ 	// enables extendedDynamicState (or GPL / shader objects / some EDS3 states) explicitly: the first
+@@ -2496,12 +2515,17 @@ void WindowContext::CreateVulkan() {
+ 				}
+ 			}
+ 		}
+-		// ASTROHYBRID_LOW_LATENCY (lowLatency.h): VK_NV_low_latency2 with present IDs.
+-		if (LowLatency::WantExtensions(
+-		        HasExtension(available_extensions, VK_NV_LOW_LATENCY_2_EXTENSION_NAME),
+-		        HasExtension(available_extensions, VK_KHR_PRESENT_ID_EXTENSION_NAME))) {
+-			device_extensions.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+-			device_extensions.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
++		// ASTROHYBRID_LOW_LATENCY (lowLatency.h): VK_NV_low_latency2 with present IDs, or
++		// VK_AMD_anti_lag.
++		switch (LowLatency::WantExtensions(HasExtension(available_extensions, VK_NV_LOW_LATENCY_2_EXTENSION_NAME),
++		                                   HasExtension(available_extensions, VK_KHR_PRESENT_ID_EXTENSION_NAME),
++		                                   HasExtension(available_extensions, VK_AMD_ANTI_LAG_EXTENSION_NAME))) {
++			case LowLatency::Extensions::NvLowLatency2:
++				device_extensions.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
++				device_extensions.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
++				break;
++			case LowLatency::Extensions::AmdAntiLag: device_extensions.push_back(VK_AMD_ANTI_LAG_EXTENSION_NAME); break;
++			case LowLatency::Extensions::None: break;
+ 		}
+ 		// Graphics pipeline libraries (KYTY_PIPELINE_LIBRARY, pipeline/pipelineLibrary.h): only
+ 		// enabled when requested, so the default device is unchanged.
+@@ -2535,7 +2559,9 @@ void WindowContext::CreateVulkan() {
+ 	}
+ 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
+ 	if (HasExtension(device_extensions, VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) {
+-		LowLatency::OnDeviceCreated(static_cast<VkDevice>(graphic_ctx.device));
++		LowLatency::OnDeviceCreated(static_cast<VkDevice>(graphic_ctx.device), LowLatency::Extensions::NvLowLatency2);
++	} else if (g_anti_lag_enabled) {
++		LowLatency::OnDeviceCreated(static_cast<VkDevice>(graphic_ctx.device), LowLatency::Extensions::AmdAntiLag);
+ 	}
+ 	FrameGen::OnDeviceReady();
+ 	Xess::OnDeviceReady(static_cast<VkInstance>(graphic_ctx.instance),
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 7e70d835..d999c9b0 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -58,6 +58,7 @@
+ #include <windows.h>
+ #else
+ #include <dlfcn.h>
++#include <pthread.h>
+ #endif
+ 
+ namespace Libs {
+@@ -288,8 +289,23 @@ void ApplyPadOutput(int handle, uint32_t& seen, KytyGpuPadOutput& applied) {
+ 	applied      = out;
+ }
+ 
++// The relay's poll interval (ASTROHYBRID_PAD_POLL_MS, 1-16, default 1). The DualSense reports every
++// 4 ms over USB and the game reads its pad once per frame; at 4 ms the relay added 0-4 ms (2 on
++// average) between Kyty's pad state and the host's, at 1 ms 0-1.
++std::chrono::milliseconds RelayInterval() {
++	static const std::chrono::milliseconds interval = [] {
++		const char* value = std::getenv("ASTROHYBRID_PAD_POLL_MS");
++		const int   ms    = value != nullptr ? std::atoi(value) : 1;
++		return std::chrono::milliseconds(ms >= 1 && ms <= 16 ? ms : 1);
++	}();
++	return interval;
++}
++
+ void Relay() {
+ 	namespace Controller = Libs::Controller;
++#if defined(__linux__)
++	pthread_setname_np(pthread_self(), "KytyPadRelay");
++#endif
+ 	if (Controller::PadInit() != 0) {
+ 		Log(2, "input relay: Kyty's PadInit failed");
+ 		return;
+@@ -317,7 +333,8 @@ void Relay() {
+ 	float prev_q[4]  = {0.0f, 0.0f, 0.0f, 1.0f};
+ 	auto  prev_time  = std::chrono::steady_clock::now();
+ 	bool  prev_valid = false;
+-	Log(0, "input relay: motion sensors %s", motion ? "-> host" : "not relayed");
++	Log(0, "input relay: motion sensors %s, polled every %lld ms", motion ? "-> host" : "not relayed",
++	    static_cast<long long>(RelayInterval().count()));
+ 	uint32_t         output_seen = 0;
+ 	KytyGpuPadOutput output_applied {};
+ 	while (!g_relay_stop.load(std::memory_order_acquire)) {
+@@ -379,7 +396,7 @@ void Relay() {
+ 			g_host.publish_pad(g_host.user, 0, &state);
+ 		}
+ 		ApplyPadOutput(handle, output_seen, output_applied);
+-		std::this_thread::sleep_for(std::chrono::milliseconds(4));
++		std::this_thread::sleep_for(RelayInterval());
+ 	}
+ }
+ 
+-- 
+2.0
+

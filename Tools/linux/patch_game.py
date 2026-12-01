@@ -55,13 +55,20 @@ LIGHTING = [
     ("lighting shaders off", "0fb682a00700008887e4050000", "b80000000090908887e4050000"),
 ]
 CMDBUF_TABLE_16 = "1000000010000000100000001000000010000000100020003000400008000000"
+# 32 MiB per render worker (two buffers each): Pro mode overflows 16 MiB in heavy scenes (the gorilla
+# level, after a boss), repeatedly, and the soft assert's dropped allocations then reach Kyty's Agc.
+CMDBUF_TABLE_32 = "2000000020000000200000002000000020000000100020003000400008000000"
 BASE_PATCHES = [
     ("cmdbuf_worker_mib_table", "0700000007000000040000000400000006000000100020003000400008000000", CMDBUF_TABLE_16),
     ("cmdbuf_worker_mib_table_16", "0800000008000000080000000800000008000000100020003000400008000000", CMDBUF_TABLE_16),
+    ("cmdbuf_worker_mib_table_32", CMDBUF_TABLE_16, CMDBUF_TABLE_32),
     ("cmdbuf_null_memcpy_guard1", "4531FFEB0F49C1E4024D29E74983E7FC4D897E18488B7318", "4531FFEB2649C1E4024D29E74983E7FC4D897E18488B7318"),
     ("cmdbuf_null_memcpy_guard2", "4531FFEB0F49C1E4024D29E74983E7FC4D897E18488B7328", "4531FFEB5849C1E4024D29E74983E7FC4D897E18488B7328"),
     ("cmdbuf_null_memcpy_guard3", "4531FFEB134A8D04A5000000004929C74983E7FC4D897E18488B7320", "4531FFEB634A8D04A5000000004929C74983E7FC4D897E18488B7320"),
     ("garlic_pool_plus_256mib", "B80000C08748C785", "B80000C09748C785"),
+    # The 32 MiB buffers take 160 MiB more of the Garlic pool: +512 MiB in all, 2684 MiB (Pro mode, which
+    # adds 392 MiB on its own path, 3076 MiB).
+    ("garlic_pool_plus_512mib", "B80000C09748C785", "B80000C0A748C785"),
 ]
 
 
@@ -159,6 +166,14 @@ def soft_assert(buffer: bytearray) -> int:
     return 1
 
 
+def write_atomic(path: Path, data: bytes | bytearray) -> None:
+    """Writes by rename: a running game keeps its old file (an in-place rewrite gives it SIGBUS)."""
+    temporary = path.with_name(path.name + ".new")
+    temporary.write_bytes(data)
+    temporary.chmod(0o755)
+    temporary.replace(path)
+
+
 def write_variant(run: Path, base: bytes | bytearray, patches, label: str, written: list[str]) -> bytearray | None:
     buffer = bytearray(base)
     for patch in patches:
@@ -171,8 +186,7 @@ def write_variant(run: Path, base: bytes | bytearray, patches, label: str, writt
             log(f"==   {label}: '{name}' did not match; variant skipped")
             return None
     target = run / f"AstroBot-{label}"
-    target.write_bytes(buffer)
-    target.chmod(0o755)
+    write_atomic(target, buffer)
     written.append(target.name)
     log(f"==   wrote {target.name}")
     return buffer
@@ -191,15 +205,16 @@ def main(argv: list[str]) -> int:
         raise SystemExit(f"{base_path} is missing; run setup first")
 
     base = bytearray(base_path.read_bytes())
-    # Same base patches as the Windows setup (AstroHybrid.App/Services/GameSetup.cs): 16 MiB worker
-    # command buffers, NULL-memcpy guards (#47, #50, #6, #159) and the Garlic pool +256 MiB (#166).
+    # The Windows setup's base patches (AstroHybrid.App/Services/GameSetup.cs): 16 MiB worker command
+    # buffers, NULL-memcpy guards (#47, #50, #6, #159) and the Garlic pool +256 MiB (#166); then 32 MiB
+    # buffers and +512 MiB here.
     base_changed = False
     for name, original, patched in BASE_PATCHES:
         count = apply_all(base, name, bytes.fromhex(original), bytes.fromhex(patched))
         base_changed |= count > 0
         log(f"==   {name}: {count} match(es)")
     if base_changed:
-        base_path.write_bytes(base)
+        write_atomic(base_path, base)
     # The toml patterns are the bare 6-byte JE (17 matches in 01.019.000: patching all of them breaks
     # unrelated branches, e.g. an empty std::function throw at ps_logo). Use the Windows setup's unique
     # patterns (GameSetup.cs FasterLightingPatches) and require exactly one match.
@@ -251,8 +266,7 @@ def main(argv: list[str]) -> int:
                 ok = False
                 break
         if ok:
-            (run / "AstroBot-NonRT").write_bytes(nonrt)
-            (run / "AstroBot-NonRT").chmod(0o755)
+            write_atomic(run / "AstroBot-NonRT", nonrt)
             written.append("AstroBot-NonRT")
             features["nonTiledLighting"] = True
             log("==   wrote AstroBot-NonRT")

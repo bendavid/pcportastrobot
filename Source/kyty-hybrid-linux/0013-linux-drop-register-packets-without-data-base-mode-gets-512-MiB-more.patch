@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Tue, 1 Dec 2026 14:00:00 +0100
+Subject: [PATCH] linux: drop register packets without data; base mode gets 512
+ MiB more
+
+Astro Bot's soft command-buffer assert (AstroBot-SoftAssert, written by
+Tools/linux/patch_game.py) lets a frame that overflows its command buffers
+go on: the allocation returns null and the caller drops its work. One
+caller does not check, and passes the null register data to
+Agc{Cx,Sh,Uc}RegIndirectPatchSetAddress, where Kyty exited ("Not
+implemented (regs == nullptr)", agc.cpp). The packet now becomes a NOP of
+the same size (logged up to four times), so the frame drops those
+registers along with the rest of what did not fit.
+
+patch_game.py now gives the render workers 32 MiB command buffers (16
+before) and grows the Garlic pool by 512 MiB (256 before), so heavy
+Pro-mode scenes (the gorilla level) no longer overflow. The game reserves
+all of its direct memory at boot. In base mode its 128 MiB video-player
+heap then no longer fit in 13824 MiB ("Can't allocate direct memory"), so
+base mode now gets 13824 + 512 MiB; Pro mode already has 13824 + 1216.
+
+Sky Garden, headless: Pro mode with FSR 4 61 fps (62 before), base mode
+with FSR 3.1 68 fps, no memory errors.
+---
+ src/kernel/memory.cpp                  |  8 ++++--
+ src/libs/agc.cpp                       | 35 +++++++++++++++++++++++---
+ tests/VirtualMemoryAllocationTests.cpp |  5 ++--
+ 3 files changed, 41 insertions(+), 7 deletions(-)
+
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index 12c76744..192db259 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -951,9 +951,13 @@ public:
+ 
+ 	KYTY_CLASS_NO_COPY(PhysicalMemory);
+ 
+-	// PS5 Pro (Trinity) mode gives titles 1216 MiB more (as upstream KytyPS5).
++	// PS5 Pro (Trinity) mode gives titles 1216 MiB more (as upstream KytyPS5). Base mode gets 512 MiB
++	// more than the PS5's 13824: Astro Bot reserves all of its direct memory up front, and AstroHybrid's
++	// executable patches grow its Garlic pool by 512 MiB (32 MiB worker command buffers), after which
++	// its 128 MiB video-player heap no longer fit in 13824 (Pro mode's pool uses its own 1216).
+ 	static uint64_t TotalSize() {
+-		return static_cast<uint64_t>(::Loader::SystemContentIsTrinityMode() ? 13824 + 1216 : 13824) * 1024 * 1024;
++		return static_cast<uint64_t>(::Loader::SystemContentIsTrinityMode() ? 13824 + 1216 : 13824 + 512) * 1024 *
++		       1024;
+ 	}
+ 	static uint64_t           Size() {
+ 		EXIT_IF(g_flexible_memory_size >= TotalSize());
+diff --git a/src/libs/agc.cpp b/src/libs/agc.cpp
+index a78ceeb4..e7151f66 100644
+--- a/src/libs/agc.cpp
++++ b/src/libs/agc.cpp
+@@ -1070,6 +1070,29 @@ static int reg_indirect_patch_set_address(uint32_t* cmd, uint64_t vaddr, RegIndi
+ 	return GRAPHICS5_ERROR_INVALID_PACKET;
+ }
+ 
++// No register data for the packet: the game could not allocate it. With the soft command-buffer assert
++// (AstroBot-SoftAssert) an overflowing command buffer hands out null allocations, which the stock game
++// never does (it asserts first), and the address arrives as nullptr. The packet becomes a NOP of the
++// same size, so the frame drops these registers, like the rest of what did not fit, instead of the
++// command processor reading them from address 0; later patches of it fail as for any other packet.
++static int reg_indirect_patch_null_address(uint32_t* cmd, RegIndirectPacket type) {
++	if (!is_native_reg_indirect_packet(cmd, type)) {
++		return GRAPHICS5_ERROR_INVALID_PACKET;
++	}
++	static std::atomic<uint32_t> logged {0};
++	if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
++		std::printf("Agc: a register-indirect packet without register data (a command buffer overflowed) "
++		            "is dropped\n");
++		std::fflush(stdout);
++	}
++	cmd[0] = KYTY_PM4(RegIndirectPacketSizeDw, Pm4::IT_NOP, Pm4::R_ZERO);
++	cmd[1] = 0;
++	cmd[2] = 0;
++	cmd[3] = 0;
++	cmd[4] = 0;
++	return OK;
++}
++
+ static int reg_indirect_patch_set_num_registers(uint32_t* cmd, uint32_t num_regs,
+                                                 RegIndirectPacket type) {
+ 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
+@@ -1104,7 +1127,9 @@ int KYTY_SYSV_ABI AgcSetCxRegIndirectPatchSetAddress(uint32_t*
+ 	     reinterpret_cast<uint64_t>(cmd), reinterpret_cast<uint64_t>(regs));
+ 
+ 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
+-	EXIT_NOT_IMPLEMENTED(regs == nullptr);
++	if (regs == nullptr) {
++		return reg_indirect_patch_null_address(cmd, RegIndirectPacket::Cx);
++	}
+ 
+ 	auto vaddr = reinterpret_cast<uint64_t>(regs);
+ 
+@@ -1120,7 +1145,9 @@ int KYTY_SYSV_ABI AgcSetShRegIndirectPatchSetAddress(uint32_t*
+ 	     reinterpret_cast<uint64_t>(cmd), reinterpret_cast<uint64_t>(regs));
+ 
+ 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
+-	EXIT_NOT_IMPLEMENTED(regs == nullptr);
++	if (regs == nullptr) {
++		return reg_indirect_patch_null_address(cmd, RegIndirectPacket::Sh);
++	}
+ 
+ 	auto vaddr = reinterpret_cast<uint64_t>(regs);
+ 
+@@ -1136,7 +1163,9 @@ int KYTY_SYSV_ABI AgcSetUcRegIndirectPatchSetAddress(uint32_t*
+ 	     reinterpret_cast<uint64_t>(cmd), reinterpret_cast<uint64_t>(regs));
+ 
+ 	EXIT_NOT_IMPLEMENTED(cmd == nullptr);
+-	EXIT_NOT_IMPLEMENTED(regs == nullptr);
++	if (regs == nullptr) {
++		return reg_indirect_patch_null_address(cmd, RegIndirectPacket::Uc);
++	}
+ 
+ 	auto vaddr = reinterpret_cast<uint64_t>(regs);
+ 
+diff --git a/tests/VirtualMemoryAllocationTests.cpp b/tests/VirtualMemoryAllocationTests.cpp
+index ccbeafb9..ac25cb68 100644
+--- a/tests/VirtualMemoryAllocationTests.cpp
++++ b/tests/VirtualMemoryAllocationTests.cpp
+@@ -89,7 +89,8 @@ using Libs::LibKernel::Memory::VirtualQueryInfo;
+ 
+ // Prospero ABI?
+ constexpr uint64_t SceKernelPageSize             = 0x4000;
+-constexpr uint64_t SceKernelTotalPhysicalSize    = 13824ull * 1024ull * 1024ull;
++// The PS5 gives titles 13824 MiB; Kyty gives base mode 512 MiB more (memory.cpp TotalSize).
++constexpr uint64_t SceKernelTotalPhysicalSize    = (13824ull + 512ull) * 1024ull * 1024ull;
+ constexpr uint64_t TestFlexibleMemorySize        = 3072ull * 1024ull * 1024ull;
+ constexpr int      SceKernelProtCpuRead          = 0x01;
+ constexpr int      SceKernelProtCpuRw            = 0x02;
+@@ -1082,7 +1083,7 @@ void TestFlexibleMemoryCapacityIsBootFixed() {
+ 	      "boot flexible pool did not use the param.json value");
+ 	Check(test, configured == baseline, "boot flexible pool did not start at configured capacity");
+ 	Check(test, backing == SceKernelTotalPhysicalSize,
+-	      "boot backing is not the single 13.5 GiB physical file");
++	      "boot backing is not the single 14 GiB physical file");
+ 	Check(test, backing == Libs::LibKernel::Memory::KernelGetDirectMemorySize() + configured,
+ 	      "direct and flexible regions do not partition the boot backing");
+ 
+-- 
+2.0
+

@@ -16,12 +16,15 @@
 #                       llvm-profdata merge --text -o Tools/linux/pgo/<name>.proftext <file.profraw>
 #   KYTY_JOBS           parallel compile jobs (default: nproc; lower it on PCs short of RAM)
 #   KYTY_PGO_PROFILE    profile to use (.proftext or .profdata; default: last Tools/linux/pgo/*.proftext by name)
+#   KYTY_CP_DIAGNOSTICS ON: command-processor per-draw diagnostics (KYTY_CP_COMMIT_STATS); default OFF
+#   KYTY_MARCH          host -march (default empty: the compiler's baseline x86-64, SSE2 only;
+#                       x86-64-v3 as Kyty's releases, or native for this PC only)
 # A profile matches the source it was recorded with; after big Kyty changes record a new one.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 SRC=${KYTY_SRC:-"$ROOT/Tools/KytyPS5-jetsku"}
-BUILD=${1:-"$ROOT/Build/kyty-clang"}
+BUILD=$(realpath -m "${1:-$ROOT/Build/kyty-clang}")
 CC=${CC:-clang}
 CXX=${CXX:-clang++}
 
@@ -67,8 +70,9 @@ cmake -S "$SRC" -B "$BUILD" -G Ninja "${PGO_ARGS[@]}" \
   -DCMAKE_C_FLAGS="-O3 -fPIC" \
   -DCMAKE_CXX_FLAGS="-O3 -fPIC" \
   -DKYTY_BUILD_LAUNCHER=OFF \
-  -DKYTY_CP_DIAGNOSTICS=OFF \
+  -DKYTY_CP_DIAGNOSTICS="${KYTY_CP_DIAGNOSTICS:-OFF}" \
   -DKYTY_BUILD_ORIGIN=Source \
+  -DKYTY_MARCH="${KYTY_MARCH:-}" \
   -DBUILD_TESTING=OFF
 
 echo "== building the emulator objects"

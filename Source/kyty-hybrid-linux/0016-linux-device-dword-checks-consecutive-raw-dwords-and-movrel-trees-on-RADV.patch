@@ -1,0 +1,681 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Tue, 1 Dec 2026 20:00:00 +0100
+Subject: [PATCH] linux: device dword checks, consecutive raw dwords and movrel
+ trees on RADV
+
+Astro Bot, Pro mode + FSR 4, RX 7900 XTX (RADV), uncapped: guest GPU
+time per frame (KYTY_GPU_TIMING) 13.61 -> 12.15 ms, 62 -> 66 fps (4-run
+means), which reaches the command processor's limit.
+- KYTY_DEVICE_DWORD_CHECKS (default on): RADV reports a 4-byte
+  robustStorageBufferAccessSizeAlignment, so every buffer dword kept a
+  shader bounds check and a branch (and KYTY_BRANCHLESS_LOADS did
+  nothing). Guest storage buffers are bound in whole dwords, so the
+  device's 4-byte check is the same check. A binding of less than one
+  dword, the one exception, is reported. 13.61 -> 13.13 ms.
+- KYTY_CONSECUTIVE_RAW_DWORDS (default on): the dwords of a
+  device-checked, unswizzled multi-dword load index from the first one,
+  which the host folds into the load's offset.
+- KYTY_MOVREL_TREE (default on): a V_MOVRELS select chain becomes a
+  binary search on uniform branches marked DontFlatten, and chains on one
+  index share a tree. RADV turned the KYTY_MOVREL_SWITCH switch back into
+  one select per register. The foliage vertex shaders drop from 145
+  spilled SGPRs to 5. 13.13 -> 12.15 ms.
+
+Tests: the codegen GPU tests cover the trees (grouped and not) and run
+the device-checked loads at a 4-byte alignment.
+shader_recompiler_compute_tests builds on Linux again (FSR 4 headers,
+exceptions, wayland-client), and KYTY_CODEGEN_TEST_SKIP skips named
+checks.
+---
+ CMakeLists.txt                                |   6 +
+ .../renderer/pipeline/descriptors.cpp         |  11 +
+ .../presentation/window/vulkanWindow.cpp      |  11 +-
+ .../shader/recompiler/CodegenFingerprint.cpp  |   6 +
+ .../shader/recompiler/CodegenOptions.cpp      |   3 +
+ .../shader/recompiler/CodegenOptions.h        |  10 +
+ .../backend/spirv/spirvEmitterInternal.h      |   6 +
+ .../backend/spirv/spirvEmitterMemory.cpp      |  35 ++-
+ .../backend/spirv/spirvEmitterProgram.cpp     | 227 ++++++++++++++++++
+ tests/ShaderCodegenTests.inc                  |  78 ++++--
+ tests/ShaderRecompilerComputeTests.cpp        |   8 +-
+ 11 files changed, 377 insertions(+), 24 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b02c6868..5b6d3323 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1127,6 +1127,11 @@ if(LINUX)
+ endif()
+ 
+ add_kyty_full_emulator_test(shader_recompiler_compute_tests "${KYTY_TESTS_DIR}/ShaderRecompilerComputeTests.cpp")
++# The renderer's FSR sources need the emulator's FSR 4 headers, and the test harness throws.
++target_include_directories(shader_recompiler_compute_tests PRIVATE "${KYTY_SOURCE_DIR}/fsr4/include")
++if(NOT KYTY_CLANG_CL)
++	target_compile_options(shader_recompiler_compute_tests PRIVATE -fexceptions)
++endif()
+ 
+ set(gpu_test_generated_dir "${PROJECT_BINARY_DIR}/gpu_test_shaders")
+ set(gpu_test_ms_depth_source
+@@ -2553,6 +2558,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+ 	set(KYTY_SDL3_WAYLAND_PROTOCOLS "${CMAKE_BINARY_DIR}/3rdparty/SDL3/wayland-generated-protocols")
+ 	if(KYTY_WAYLAND_CLIENT_FOUND AND SDL_WAYLAND)
+ 		target_link_libraries(kyty_emulator PkgConfig::KYTY_WAYLAND_CLIENT)
++		target_link_libraries(shader_recompiler_compute_tests PkgConfig::KYTY_WAYLAND_CLIENT)
+ 		set(kyty_wayland_color_src "${KYTY_SOURCE_DIR}/graphics/presentation/window/waylandColor.cpp")
+ 		set_property(SOURCE "${kyty_wayland_color_src}" APPEND PROPERTY COMPILE_DEFINITIONS KYTY_WAYLAND_COLOR)
+ 		set_property(SOURCE "${kyty_wayland_color_src}" APPEND PROPERTY INCLUDE_DIRECTORIES
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 3ec93a4c..1bb30b3c 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -269,6 +269,17 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 	    std::min(size + adjustment >= 4u ? Common::AlignDown(size + adjustment, uint64_t {4})
+ 	                                     : size + adjustment,
+ 	             StorageRangeCap(graphics));
++	if (size + adjustment < 4u) {
++		// The shaders' dword checks read nothing from it; a device that checks bounds in whole
++		// dwords and leaves plain dword loads to that check (HostBufferRobustness) reads its dword.
++		static std::atomic_bool reported {false};
++		if (!reported.exchange(true)) {
++			Log::WriteToConsoleAndLog(fmt::format(
++			    "Storage buffer binding of less than one dword: guest=0x{:016x} size={} "
++			    "adjustment={} (first only)\n",
++			    address, size, adjustment));
++		}
++	}
+ 	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, range};
+ 	descriptor_scope.Stop();
+ 	const auto invalidate_start = resource.written ? BufferLookupStats::Now() : 0;
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index 0fbaafca..1b14bc98 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -1166,9 +1166,18 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 	// exactly the shaders' own dword bounds check, which they can then leave to the device.
+ 	{
+ 		ShaderRecompiler::Spirv::HostBufferRobustness robustness {};
++		// A 4-byte alignment (RADV) gives the same check: every guest storage buffer is bound in
++		// whole dwords (NativeStorageBuffer), so rounding its range up to 4 bytes changes nothing.
++		// The one exception, a binding of less than one dword, is reported when it happens.
++		// KYTY_DEVICE_DWORD_CHECKS=0 keeps the shader-side checks on such a device.
++		const bool dword_alignment_accepted = [] {
++			const auto* value = std::getenv("KYTY_DEVICE_DWORD_CHECKS");
++			return value == nullptr || std::strcmp(value, "0") != 0;
++		}();
++		const auto storage_alignment = robustness2_properties.robustStorageBufferAccessSizeAlignment;
+ 		robustness.storage_dword_loads_return_zero =
+ 		    robustness2_ext_enabled && supported_robustness2.robustBufferAccess2 == VK_TRUE &&
+-		    robustness2_properties.robustStorageBufferAccessSizeAlignment == 1u;
++		    (storage_alignment == 1u || (storage_alignment == 4u && dword_alignment_accepted));
+ 		// KYTY_UNIFORM_BUFFERS: uniform ranges are bound in whole dwords. The device checks bounds
+ 		// in units of this alignment (16 on NVIDIA): a constant read in the last partial unit past
+ 		// a V#'s end may return the buffer's bytes instead of 0; reads beyond it return 0. The
+diff --git a/src/graphics/shader/recompiler/CodegenFingerprint.cpp b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
+index adee1150..146178c9 100644
+--- a/src/graphics/shader/recompiler/CodegenFingerprint.cpp
++++ b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
+@@ -117,6 +117,12 @@ std::vector<uint8_t> CodegenFingerprint() {
+ 	if (options.branchless_loads) {
+ 		b.Text("branchless_loads");
+ 	}
++	if (options.consecutive_raw_dwords) {
++		b.Text("consecutive_raw_dwords");
++	}
++	if (options.movrel_switch && options.movrel_tree) {
++		b.Text("movrel_tree");
++	}
+ 	if (options.branchless_lds) {
+ 		b.Text("branchless_lds");
+ 	}
+diff --git a/src/graphics/shader/recompiler/CodegenOptions.cpp b/src/graphics/shader/recompiler/CodegenOptions.cpp
+index 6cd6a763..108f29e9 100644
+--- a/src/graphics/shader/recompiler/CodegenOptions.cpp
++++ b/src/graphics/shader/recompiler/CodegenOptions.cpp
+@@ -24,6 +24,7 @@ CodegenOptions FromEnvironment() {
+ 	options.movrel_range = EnvFlag("KYTY_MOVREL_RANGE", options.movrel_range);
+ 	options.movrel_known_zeros = EnvFlag("KYTY_MOVREL_KNOWN_ZEROS", options.movrel_known_zeros);
+ 	options.movrel_switch      = EnvFlag("KYTY_MOVREL_SWITCH", options.movrel_switch);
++	options.movrel_tree        = EnvFlag("KYTY_MOVREL_TREE", options.movrel_tree);
+ 	options.uniform_lane_reads = EnvFlag("KYTY_UNIFORM_LANE_READS", options.uniform_lane_reads);
+ 	options.short_f32_helpers  = EnvFlag("KYTY_SHORT_F32_HELPERS", options.short_f32_helpers);
+ 	options.fast_float_min_max = EnvFlag("KYTY_FAST_FMINMAX", options.fast_float_min_max);
+@@ -39,6 +40,8 @@ CodegenOptions FromEnvironment() {
+ 	options.lod_stats_gate = EnvFlag("KYTY_LOD_STATS_GATE", options.lod_stats_gate);
+ 	options.robust_buffer_loads = EnvFlag("KYTY_ROBUST_BUFFER_LOADS", options.robust_buffer_loads);
+ 	options.branchless_loads    = EnvFlag("KYTY_BRANCHLESS_LOADS", options.branchless_loads);
++	options.consecutive_raw_dwords =
++	    EnvFlag("KYTY_CONSECUTIVE_RAW_DWORDS", options.consecutive_raw_dwords);
+ 	options.branchless_lds      = EnvFlag("KYTY_BRANCHLESS_LDS", options.branchless_lds);
+ 	options.lane_local          = EnvFlag("KYTY_LANE_LOCAL", options.lane_local);
+ 	options.readonly_buffers    = EnvFlag("KYTY_READONLY_BUFFERS", options.readonly_buffers);
+diff --git a/src/graphics/shader/recompiler/CodegenOptions.h b/src/graphics/shader/recompiler/CodegenOptions.h
+index 1d71d48c..491c9109 100644
+--- a/src/graphics/shader/recompiler/CodegenOptions.h
++++ b/src/graphics/shader/recompiler/CodegenOptions.h
+@@ -88,6 +88,12 @@ struct CodegenOptions {
+ 	// an OpSwitch on M0 / 16 whose cases hold the select chains of their 16 index values. M0 is
+ 	// uniform, so the host runs one short chain instead of a select per register. Exact.
+ 	bool movrel_switch = true;
++	// KYTY_MOVREL_TREE (default on; =0 off), with movrel_switch: the chain is a binary search with
++	// branches the host keeps (spirvEmitterProgram.cpp EmitIndexedSelectTree) instead of a switch,
++	// whose cases AMD's compiler flattens back into the whole select chain; chains on one index
++	// share a tree. Exact. Astro Bot Pro + FSR 4 on an RX 7900 XTX: guest GPU time per frame
++	// 13.1 -> 12.1 ms.
++	bool movrel_tree = true;
+ 	// KYTY_UNIFORM_LANE_READS (default on since claude/u59-gpu; =0 off): the shuffle result of V_READFIRSTLANE/V_READLANE
+ 	// (every lane already holds the same value) passes through OpGroupNonUniformBroadcastFirst,
+ 	// which returns it unchanged but lets the host compiler treat it and everything derived from
+@@ -143,6 +149,10 @@ struct CodegenOptions {
+ 	// Formatted, indirect and BDA loads keep their branches; so does everything on a device without
+ 	// robustBufferAccess2.
+ 	bool branchless_loads = false;
++	// KYTY_CONSECUTIVE_RAW_DWORDS=0: compute every dword address of a device-checked raw multi-dword
++	// buffer load on its own instead of as the first dword's index plus its position
++	// (spirvEmitterMemory.cpp DeviceCheckedRawIndices).
++	bool consecutive_raw_dwords = true;
+ 	// KYTY_BRANCHLESS_LDS=1 (default off): with branchless_loads, a workgroup-memory LDS or scratch dword
+ 	// load also selects its element index to 0 (an element every such array has) where EXEC or the
+ 	// bounds rule it out, then selects zero for the value, instead of two nested branches. Measured
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+index 55365145..03662927 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+@@ -221,6 +221,12 @@ struct EmitterState {
+ 	std::unordered_set<const IR::Inst*> indexed_select_heads;
+ 	std::unordered_set<const IR::Inst*> indexed_select_members;
+ 	std::unordered_set<const IR::Inst*> indexed_select_compares;
++	// KYTY_MOVREL_TREE: chain heads emitted together with an earlier head of the same index in
++	// their block (leader -> the others, in order), and the value each of the others got, per lane
++	// half.
++	std::unordered_map<const IR::Inst*, std::vector<const IR::Inst*>>  indexed_select_groups;
++	std::unordered_set<const IR::Inst*>                                indexed_select_followers;
++	std::map<std::pair<const IR::Inst*, uint32_t>, uint32_t>          indexed_select_follower_values;
+ };
+ 
+ uint32_t TypeVoid(EmitterState& state);
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+index e4c31546..aee35e6b 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+@@ -1468,6 +1468,29 @@ uint32_t LoadIndirectFormattedX(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 	});
+ }
+ 
++// The dword indices of a raw multi-dword buffer load whose dwords the device bounds-checks
++// (DeviceChecksDwordLoad). Without swizzling the dwords are consecutive, so dword k is the first
++// one's index plus k: the host folds k into the load's offset instead of repeating the address
++// arithmetic (guest offsets, base adjustment, saturation) for every dword. The first index is a
++// byte address shifted right by 2, so adding k <= 3 cannot wrap; only an access whose 32-bit guest
++// offset wraps between its dwords (within 12 bytes of 4 GiB) reads its later dwords as out of range
++// (zero) instead of at the wrapped low address. Swizzled buffers keep the per-dword addresses.
++std::array<uint32_t, 4> DeviceCheckedRawIndices(ValueEmitContext& ctx, const IR::Inst& inst,
++                                                const IR::MemoryInfo& mem, uint32_t components) {
++	auto&                   state   = ctx.state;
++	const auto              packed  = StorageBufferPackedStride(state, mem);
++	const bool              swizzle = (packed & 0x3fffu) != 0u && (packed & (1u << 14u)) != 0u;
++	std::array<uint32_t, 4> indices {};
++	indices[0] = DwordIndex(ctx, inst, RebaseRawComponent(mem, 0u));
++	for (uint32_t component = 1; component < components; component++) {
++		indices[component] =
++		    swizzle || !GetCodegenOptions().consecutive_raw_dwords
++		        ? DwordIndex(ctx, inst, RebaseRawComponent(mem, component))
++		        : Binary(state, spv::OpIAdd, TypeU32(state), indices[0], ConstantU32(state, component));
++	}
++	return indices;
++}
++
+ uint32_t LoadWideBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {
+ 	auto& state = ctx.state;
+ 	// KYTY_BRANCHLESS_LOADS: raw dwords of a device-checked storage buffer, each selected by EXEC.
+@@ -1476,10 +1499,11 @@ uint32_t LoadWideBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t co
+ 	    BranchlessLoadKind(state, mem) == BranchlessLoad::Device) {
+ 		const auto              active   = ctx.Arg(inst, inst.NumArgs() - 1);
+ 		const auto              resource = PrepareMemoryResourceAccess(state, mem);
++		const auto              indices  = DeviceCheckedRawIndices(ctx, inst, mem, components);
+ 		std::array<uint32_t, 4> values {};
+ 		for (uint32_t component = 0; component < components; component++) {
+-			const auto index  = DwordIndex(ctx, inst, RebaseRawComponent(mem, component));
+-			values[component] = ZeroUnless(state, active, LoadWordInBounds(ctx, resource, index));
++			values[component] =
++			    ZeroUnless(state, active, LoadWordInBounds(ctx, resource, indices[component]));
+ 		}
+ 		return ConstructU32Composite(state, components, values);
+ 	}
+@@ -1497,6 +1521,13 @@ uint32_t LoadWideBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t co
+ 			    return LoadFormattedPrepared(ctx, inst, mem, resource, info, components);
+ 		    }
+ 		    std::array<uint32_t, 4> values {};
++		    if (mem.kind == IR::ResourceKind::Buffer && DeviceChecksDwordLoad(resource)) {
++			    const auto indices = DeviceCheckedRawIndices(ctx, inst, mem, components);
++			    for (uint32_t component = 0; component < components; component++) {
++				    values[component] = LoadWordInBounds(ctx, resource, indices[component]);
++			    }
++			    return ConstructU32Composite(state, components, values);
++		    }
+ 		    for (uint32_t component = 0; component < components; component++) {
+ 			    values[component] =
+ 			        LoadWordPrepared(ctx, inst, RebaseRawComponent(mem, component), resource);
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
+index 05061b80..a7a963cb 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
+@@ -6,6 +6,9 @@
+ #include "graphics/shader/recompiler/ir/passes/BindingLayout.h"
+ 
+ #include <algorithm>
++#include <map>
++#include <set>
++#include <span>
+ #include <array>
+ #include <bit>
+ #include <functional>
+@@ -529,6 +532,104 @@ const IR::Inst* NextIndexedSelect(const IR::Inst& inst, const IndexedSelectLink&
+ 
+ // Shorter chains stay selects.
+ constexpr size_t MinIndexedSelects = 16;
++// KYTY_MOVREL_TREE: a chain of at least this many links can join a group, which is converted when
++// its chains have MinIndexedSelects links together (a V_MOVRELS read of each component of an
++// array element: several chains on one index).
++constexpr size_t MinGroupedSelects = 4;
++
++// The values a chain from `head` (with its inner links `members`) selects among, and its fallback.
++void ForEachIndexedSelectValue(const IR::Inst& head, std::span<const IR::Inst* const> members,
++                               auto&& fn) {
++	IndexedSelectLink link;
++	IndexedSelectLinkOf(head, link);
++	fn(link.value);
++	for (const auto* member: members) {
++		IndexedSelectLinkOf(*member, link);
++		fn(link.value);
++	}
++	fn(link.rest);
++}
++
++// KYTY_MOVREL_TREE: groups the chain heads of a block that select on the same index, at the first
++// of them (the leader), when every value a later one selects among is defined before the leader.
++// Chains with MinIndexedSelects links or more are heads already; shorter ones (`shorter`) join a
++// group only when the group's chains have MinIndexedSelects links together.
++void GroupIndexedSelects(EmitterState&                                                state,
++                         const std::unordered_map<const IR::Inst*, std::vector<const IR::Inst*>>& shorter) {
++	std::unordered_map<const IR::Inst*, std::vector<const IR::Inst*>> members_of;
++	for (const auto& [head, members]: shorter) {
++		members_of.emplace(head, members);
++	}
++	for (const auto* block: state.program.blocks) {
++		std::unordered_map<const IR::Inst*, size_t> position;
++		std::vector<const IR::Inst*>                heads;
++		size_t                                      index = 0;
++		for (const auto& inst: *block) {
++			position.emplace(&inst, index++);
++			if (state.indexed_select_heads.contains(&inst) || shorter.contains(&inst)) {
++				heads.push_back(&inst);
++			}
++		}
++		if (heads.size() < 2u && (heads.empty() || state.indexed_select_heads.contains(heads[0]))) {
++			continue;
++		}
++		const auto members = [&](const IR::Inst* head) -> std::vector<const IR::Inst*> {
++			if (const auto it = members_of.find(head); it != members_of.end()) return it->second;
++			std::vector<const IR::Inst*> list;
++			IndexedSelectLink            link;
++			IndexedSelectLink            next;
++			IndexedSelectLinkOf(*head, link);
++			for (const auto* current = head;;) {
++				const auto* rest = NextIndexedSelect(*current, link, next);
++				if (rest == nullptr) break;
++				list.push_back(rest);
++				current = rest;
++				link    = next;
++			}
++			return list;
++		};
++		std::unordered_set<const IR::Inst*> grouped;
++		for (size_t first = 0; first < heads.size(); first++) {
++			const auto* leader = heads[first];
++			if (grouped.contains(leader)) continue;
++			IndexedSelectLink leader_link;
++			IndexedSelectLinkOf(*leader, leader_link);
++			const auto                   leader_at = position.at(leader);
++			std::vector<const IR::Inst*> group {leader};
++			size_t                       links = members(leader).size() + 1u;
++			for (size_t later = first + 1u; later < heads.size(); later++) {
++				const auto*       head = heads[later];
++				IndexedSelectLink link;
++				IndexedSelectLinkOf(*head, link);
++				if (grouped.contains(head) || !(link.index == leader_link.index)) continue;
++				const auto list      = members(head);
++				bool       available = true;
++				ForEachIndexedSelectValue(*head, list, [&](IR::Value value) {
++					const auto* def = value.Resolve().TryInstruction();
++					if (def != nullptr && def->Parent() == block &&
++					    position.at(def) >= leader_at) {
++						available = false;
++					}
++				});
++				if (!available) continue;
++				group.push_back(head);
++				links += list.size() + 1u;
++			}
++			if (links < MinIndexedSelects) continue;
++			for (const auto* head: group) {
++				grouped.insert(head);
++				state.indexed_select_heads.insert(head);
++				const auto list = members(head);
++				state.indexed_select_members.insert(list.begin(), list.end());
++			}
++			if (group.size() > 1u) {
++				state.indexed_select_groups.emplace(
++				    leader, std::vector<const IR::Inst*>(group.begin() + 1, group.end()));
++				state.indexed_select_followers.insert(group.begin() + 1, group.end());
++			}
++		}
++	}
++}
+ 
+ void FindIndexedSelects(EmitterState& state) {
+ 	state.indexed_selects_found = true;
+@@ -538,6 +639,8 @@ void FindIndexedSelects(EmitterState& state) {
+ 	std::unordered_set<const IR::Inst*> inner;
+ 	IndexedSelectLink                   link;
+ 	IndexedSelectLink                   next;
++	// KYTY_MOVREL_TREE: chains too short on their own, kept for grouping.
++	std::unordered_map<const IR::Inst*, std::vector<const IR::Inst*>> shorter;
+ 	for (const auto* block: state.program.blocks) {
+ 		for (const auto& inst: *block) {
+ 			if (IndexedSelectLinkOf(inst, link)) {
+@@ -566,9 +669,14 @@ void FindIndexedSelects(EmitterState& state) {
+ 			if (members.size() + 1u >= MinIndexedSelects) {
+ 				state.indexed_select_heads.insert(&inst);
+ 				state.indexed_select_members.insert(members.begin(), members.end());
++			} else if (GetCodegenOptions().movrel_tree && members.size() + 1u >= MinGroupedSelects) {
++				shorter.emplace(&inst, members);
+ 			}
+ 		}
+ 	}
++	if (GetCodegenOptions().movrel_tree) {
++		GroupIndexedSelects(state, shorter);
++	}
+ 	// The compares of converted links emit nothing either, unless something else uses them.
+ 	const auto converted = [&](const IR::Inst* select) {
+ 		return state.indexed_select_heads.contains(select) ||
+@@ -587,6 +695,117 @@ void FindIndexedSelects(EmitterState& state) {
+ 	}
+ }
+ 
++// KYTY_MOVREL_TREE: a binary search over the index values of one or more chains on the same
++// index (`constants` ascending and distinct; values[chain][i] is the chain's value for constants[i],
++// its fallback where it has none), whose branches the host keeps (DontFlatten; the host would
++// otherwise turn a switch's cases back into one select per value). The index is uniform, so a read
++// runs about log2(n) scalar compares and branches and a select per chain instead of n selects.
++std::vector<uint32_t> EmitIndexedSelectTree(EmitterState& state, uint32_t selector,
++                                            std::span<const uint32_t>              constants,
++                                            const std::vector<std::vector<uint32_t>>& values,
++                                            std::span<const uint32_t>              fallbacks,
++                                            size_t first, size_t count) {
++	const size_t          leaf_entries = values.size() > 1u ? 1u : 2u;
++	std::vector<uint32_t> results(values.size());
++	if (count <= leaf_entries) {
++		for (size_t chain = 0; chain < values.size(); chain++) {
++			results[chain] = fallbacks[chain];
++		}
++		for (size_t entry = first; entry < first + count; entry++) {
++			const auto match = Binary(state, spv::OpIEqual, TypeBool(state), selector,
++			                          ConstantU32(state, constants[entry]));
++			for (size_t chain = 0; chain < values.size(); chain++) {
++				if (values[chain][entry] != fallbacks[chain]) {
++					results[chain] =
++					    Select(state, TypeU32(state), match, values[chain][entry], results[chain]);
++				}
++			}
++		}
++		return results;
++	}
++	const auto middle      = first + count / 2u;
++	const auto lower       = Binary(state, spv::OpULessThan, TypeBool(state), selector,
++	                                ConstantU32(state, constants[middle]));
++	const auto low_label   = state.builder.AllocateId();
++	const auto high_label  = state.builder.AllocateId();
++	const auto merge_label = state.builder.AllocateId();
++	state.builder.AddFunction(spv::OpSelectionMerge, merge_label,
++	                          spv::SelectionControlDontFlattenMask);
++	state.builder.AddFunction(spv::OpBranchConditional, lower, low_label, high_label);
++	EmitLabel(state, low_label);
++	const auto low =
++	    EmitIndexedSelectTree(state, selector, constants, values, fallbacks, first, middle - first);
++	const auto low_exit = state.current_label;
++	state.builder.AddFunction(spv::OpBranch, merge_label);
++	EmitLabel(state, high_label);
++	const auto high = EmitIndexedSelectTree(state, selector, constants, values, fallbacks, middle,
++	                                        first + count - middle);
++	const auto high_exit = state.current_label;
++	state.builder.AddFunction(spv::OpBranch, merge_label);
++	EmitLabel(state, merge_label);
++	for (size_t chain = 0; chain < values.size(); chain++) {
++		results[chain] = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpPhi, TypeU32(state), results[chain], low[chain], low_exit,
++		                          high[chain], high_exit);
++	}
++	return results;
++}
++
++// The cases of the chain at `head` (constant -> value; outer links take precedence over inner ones
++// with the same constant, as in the chain) and its fallback.
++uint32_t IndexedSelectCases(ValueEmitContext& ctx, const IR::Inst& head,
++                            std::map<uint32_t, uint32_t>& cases) {
++	IndexedSelectLink link;
++	IndexedSelectLinkOf(head, link);
++	for (const auto* current = &head;;) {
++		cases.try_emplace(link.constant, ctx.Def(link.value));
++		IndexedSelectLink next;
++		const auto*       rest = NextIndexedSelect(*current, link, next);
++		if (rest == nullptr) break;
++		current = rest;
++		link    = next;
++	}
++	return ctx.Def(link.rest);
++}
++
++// KYTY_MOVREL_TREE: the chain at `inst` and those of its group as one tree.
++void EmitIndexedSelectGroup(ValueEmitContext& ctx, const IR::Inst& inst) {
++	auto&                        state = ctx.state;
++	std::vector<const IR::Inst*> heads {&inst};
++	if (const auto it = state.indexed_select_groups.find(&inst);
++	    it != state.indexed_select_groups.end()) {
++		heads.insert(heads.end(), it->second.begin(), it->second.end());
++	}
++	IndexedSelectLink link;
++	IndexedSelectLinkOf(inst, link);
++	const auto                                selector = ctx.Def(link.index);
++	std::vector<std::map<uint32_t, uint32_t>> cases(heads.size());
++	std::vector<uint32_t>                     fallbacks(heads.size());
++	std::set<uint32_t>                        all;
++	for (size_t chain = 0; chain < heads.size(); chain++) {
++		fallbacks[chain] = IndexedSelectCases(ctx, *heads[chain], cases[chain]);
++		for (const auto& [constant, value]: cases[chain]) {
++			if (value != fallbacks[chain]) all.insert(constant);
++		}
++	}
++	const std::vector<uint32_t>        constants(all.begin(), all.end());
++	std::vector<std::vector<uint32_t>> values(heads.size());
++	for (size_t chain = 0; chain < heads.size(); chain++) {
++		for (const auto constant: constants) {
++			const auto it = cases[chain].find(constant);
++			values[chain].push_back(it != cases[chain].end() ? it->second : fallbacks[chain]);
++		}
++	}
++	const auto results =
++	    constants.empty()
++	        ? fallbacks
++	        : EmitIndexedSelectTree(state, selector, constants, values, fallbacks, 0u, constants.size());
++	ctx.Define(inst, results[0]);
++	for (size_t chain = 1; chain < heads.size(); chain++) {
++		state.indexed_select_follower_values[{heads[chain], state.lane_half}] = results[chain];
++	}
++}
++
+ // Emits a long indexed select chain at its outermost select as an OpSwitch on index / 16 into
+ // short select chains: the host branches on the uniform index and runs one chain of at most 16
+ // selects, while the code stays about as large as the whole chain (one case per index value
+@@ -604,6 +823,14 @@ bool EmitIndexedSelect(ValueEmitContext& ctx, const IR::Inst& inst) {
+ 	if (!state.indexed_select_heads.contains(&inst)) {
+ 		return false;
+ 	}
++	if (GetCodegenOptions().movrel_tree) {
++		if (state.indexed_select_followers.contains(&inst)) {
++			ctx.Define(inst, state.indexed_select_follower_values.at({&inst, state.lane_half}));
++		} else {
++			EmitIndexedSelectGroup(ctx, inst);
++		}
++		return true;
++	}
+ 	IndexedSelectLink link;
+ 	IndexedSelectLinkOf(inst, link);
+ 	const auto selector = ctx.Def(link.index);
+diff --git a/tests/ShaderCodegenTests.inc b/tests/ShaderCodegenTests.inc
+index 20483549..dd6da46c 100644
+--- a/tests/ShaderCodegenTests.inc
++++ b/tests/ShaderCodegenTests.inc
+@@ -120,6 +120,7 @@ void CheckMoveRelValueSet(VulkanHarness *vulkan) {
+ 
+   CodegenOptions fast = GetCodegenOptions();
+   fast.movrel_range = true;
++  fast.movrel_tree = false;
+   CodegenOptions slow = fast;
+   slow.movrel_range = false;
+   std::vector<u32> fast_spirv;
+@@ -136,6 +137,16 @@ void CheckMoveRelValueSet(VulkanHarness *vulkan) {
+   }
+   RequireEqualWords(name, "value-set readback", expected(true), fast_words);
+   RequireEqualWords(name, "legacy readback", expected(false), slow_words);
++  // KYTY_MOVREL_TREE: the v45 chain can read v60, which the v12 read writes, so the two stay
++  // separate trees.
++  {
++    CodegenOptions tree = fast;
++    tree.movrel_switch = true;
++    tree.movrel_tree = true;
++    ScopedCodegenOptions scope(tree);
++    RequireEqualWords(name, "tree readback", expected(true),
++                      RunCollect(vulkan, test, OutBase + 16u, nullptr));
++  }
+   const auto fast_selects = CountSpirv(fast_spirv, "OpSelect");
+   const auto slow_selects = CountSpirv(slow_spirv, "OpSelect");
+   Require(name, "select count", fast_selects * 3u < slow_selects,
+@@ -205,6 +216,7 @@ void CheckMoveRelKnownZeros(VulkanHarness *vulkan) {
+   // v45 chain keeps 14 links (below the switch threshold of 16) and the v12 chain 22.
+   CodegenOptions base = GetCodegenOptions();
+   base.movrel_range = true;
++  base.movrel_tree = false;
+   size_t selects[2][2] = {};
+   size_t switches[2][2] = {};
+   size_t words[2][2] = {};
+@@ -227,6 +239,24 @@ void CheckMoveRelKnownZeros(VulkanHarness *vulkan) {
+       words[known_zeros][use_switch] = spirv.size();
+     }
+   }
++  // KYTY_MOVREL_TREE: the v12 and v45 chains read the same M0, and neither reads what the other
++  // writes, so they share one tree.
++  for (const bool known_zeros : {false, true}) {
++    CodegenOptions options = base;
++    options.movrel_known_zeros = known_zeros;
++    options.movrel_switch = true;
++    options.movrel_tree = true;
++    std::vector<u32> spirv;
++    std::vector<u32> actual;
++    {
++      ScopedCodegenOptions scope(options);
++      actual = RunCollect(vulkan, test, OutBase + 2u * Count, &spirv);
++    }
++    RequireEqualWords(name, known_zeros ? "known-zeros tree readback" : "value-set tree readback",
++                      expected, actual);
++    Require(name, "tree branches", CountSpirv(spirv, "OpSwitch") == switches[known_zeros][0],
++            "KYTY_MOVREL_TREE emitted a switch");
++  }
+   Require(name, "select count", selects[1][0] * 2u < selects[0][0],
+           "known zero bits did not shrink the select chains: " + std::to_string(selects[1][0]) +
+               " vs " + std::to_string(selects[0][0]));
+@@ -1060,7 +1090,7 @@ void CheckLodStatsPlainVariant() {
+ void CheckRobustBufferLoads(VulkanHarness *vulkan) {
+   constexpr const char *name = "CodegenRobustBufferLoads";
+   using O = ShaderOpcode;
+-  if (vulkan->RobustStorageAlignment() != 1u) {
++  if (vulkan->RobustStorageAlignment() != 1u && vulkan->RobustStorageAlignment() != 4u) {
+     std::printf("[codegen] %-32s skipped (robustStorageBufferAccessSizeAlignment %u)\n", name,
+                 static_cast<u32>(vulkan->RobustStorageAlignment()));
+     return;
+@@ -2096,26 +2126,34 @@ void CheckRealtimeClock(VulkanHarness *vulkan) {
+               host.shift, clock_words[2], clock_words[1]);
+ }
+ 
++// KYTY_CODEGEN_TEST_SKIP=<name>[,<name>...]: skips the named checks (Check<name>).
++bool SkipCodegenCheck(const char *check) {
++  const char *list = std::getenv("KYTY_CODEGEN_TEST_SKIP");
++  if (list == nullptr) return false;
++  const std::string names = std::string(",") + list + ",";
++  return names.find(std::string(",") + check + ",") != std::string::npos;
++}
++
+ void RunAll(VulkanHarness *vulkan) {
+-  CheckCompressedSnormExport();
+-  CheckTranscendentalDenormInputs(vulkan);
+-  CheckExecSelects(vulkan);
+-  CheckInterpolationModes();
+-  CheckMadPositionSlice();
+-  CheckMadModes(vulkan);
+-  CheckLodStatsGate();
+-  CheckLodStatsPlainVariant();
+-  CheckIndirectImageLodStats();
+-  CheckMoveRelValueSet(vulkan);
+-  CheckMoveRelKnownZeros(vulkan);
+-  CheckUniformLaneReads(vulkan);
+-  CheckFloatMinMax(vulkan);
+-  CheckShortF32Helpers(vulkan);
+-  CheckFloatClampConstants(vulkan);
+-  CheckPackRtzExhaustive();
+-  CheckPackRtz(vulkan);
+-  CheckFloatToIntSaturation(vulkan);
+-  CheckRobustBufferLoads(vulkan);
++  if (!SkipCodegenCheck("CompressedSnormExport")) CheckCompressedSnormExport();
++  if (!SkipCodegenCheck("TranscendentalDenormInputs")) CheckTranscendentalDenormInputs(vulkan);
++  if (!SkipCodegenCheck("ExecSelects")) CheckExecSelects(vulkan);
++  if (!SkipCodegenCheck("InterpolationModes")) CheckInterpolationModes();
++  if (!SkipCodegenCheck("MadPositionSlice")) CheckMadPositionSlice();
++  if (!SkipCodegenCheck("MadModes")) CheckMadModes(vulkan);
++  if (!SkipCodegenCheck("LodStatsGate")) CheckLodStatsGate();
++  if (!SkipCodegenCheck("LodStatsPlainVariant")) CheckLodStatsPlainVariant();
++  if (!SkipCodegenCheck("IndirectImageLodStats")) CheckIndirectImageLodStats();
++  if (!SkipCodegenCheck("MoveRelValueSet")) CheckMoveRelValueSet(vulkan);
++  if (!SkipCodegenCheck("MoveRelKnownZeros")) CheckMoveRelKnownZeros(vulkan);
++  if (!SkipCodegenCheck("UniformLaneReads")) CheckUniformLaneReads(vulkan);
++  if (!SkipCodegenCheck("FloatMinMax")) CheckFloatMinMax(vulkan);
++  if (!SkipCodegenCheck("ShortF32Helpers")) CheckShortF32Helpers(vulkan);
++  if (!SkipCodegenCheck("FloatClampConstants")) CheckFloatClampConstants(vulkan);
++  if (!SkipCodegenCheck("PackRtzExhaustive")) CheckPackRtzExhaustive();
++  if (!SkipCodegenCheck("PackRtz")) CheckPackRtz(vulkan);
++  if (!SkipCodegenCheck("FloatToIntSaturation")) CheckFloatToIntSaturation(vulkan);
++  if (!SkipCodegenCheck("RobustBufferLoads")) CheckRobustBufferLoads(vulkan);
+ }
+ 
+ } // namespace CodegenTests
+diff --git a/tests/ShaderRecompilerComputeTests.cpp b/tests/ShaderRecompilerComputeTests.cpp
+index 70000059..7c7173c1 100644
+--- a/tests/ShaderRecompilerComputeTests.cpp
++++ b/tests/ShaderRecompilerComputeTests.cpp
+@@ -32467,7 +32467,13 @@ private:
+               ? robustness2_properties.robustStorageBufferAccessSizeAlignment
+               : 0u;
+       ShaderRecompiler::Spirv::SetHostBufferRobustness(
+-          {.storage_dword_loads_return_zero = m_robust_storage_alignment == 1u});
++          {.storage_dword_loads_return_zero =
++               m_robust_storage_alignment == 1u ||
++               (m_robust_storage_alignment == 4u && [] {
++                 // As the emulator (vulkanWindow.cpp): KYTY_DEVICE_DWORD_CHECKS=0 keeps the shader checks.
++                 const char *value = std::getenv("KYTY_DEVICE_DWORD_CHECKS");
++                 return value == nullptr || std::strcmp(value, "0") != 0;
++               }())});
+       ShaderRecompiler::Spirv::SetHostImageFeatures(
+           {.min_lod = available_features.shaderResourceMinLod == VK_TRUE});
+       namespace Spirv = ShaderRecompiler::Spirv;
+-- 
+2.0
+

@@ -1,0 +1,1199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Tue, 1 Dec 2026 19:00:00 +0100
+Subject: [PATCH] linux: fewer tiling round trips; pipeline statistics and
+ disassembly capture
+
+Tiling traffic in Sky Garden (Pro mode, FSR 4) falls from ~91 to ~6 MB
+per frame:
+- KYTY_PARTIAL_REBUILD (default on): a write claim on an image that owns
+  only part of its bytes rebuilds just the block rows it doesn't own
+  (bands aligned to the RenderTarget64KB XOR period), and downloads only
+  those rows (60.59 -> 61.27 fps).
+- KYTY_ZERO_FORMAT_FILL (default on): a compute fill of zero through any
+  format whose element size is the stride becomes an image clear
+  (62.02 -> 62.41 fps).
+- KYTY_COMPUTE_COPY_IMAGE (default on): the PS5 copy kernel
+  (buffer_load_format -> buffer_store_format at one index) between two
+  exact images of the same layout becomes an image copy when the source
+  owns all its bytes (UniformFillKind::Copy, TextureCache::CopyImageRange).
+  It caused the transient render-target aliasing round trips
+  (59.36 -> 59.75 fps).
+Uncapped means over 4 runs each.
+
+Diagnostics (VK_KHR_pipeline_executable_properties):
+- KYTY_PIPELINE_EXEC_STATS=1 prints the driver's statistics of each guest
+  pipeline (registers, spills, scratch, waves, instructions), keyed by the
+  VkPipeline handle the GPU op profiler prints.
+- KYTY_PIPELINE_EXEC_IR=<guest hash>[,...] writes the statistics and the
+  driver's representations (RADV: NIR and disassembly) of the pipelines
+  with those guest shaders to KYTY_PIPELINE_EXEC_IR_DIR
+  (/tmp/kyty-exec-ir).
+---
+ .../host_gpu/renderer/cache/textureCache.cpp  | 326 +++++++++++++++++-
+ .../host_gpu/renderer/cache/textureCache.h    |  36 +-
+ .../host_gpu/renderer/image/imageInfo.h       |   6 +
+ .../renderer/pipeline/pipelineExecStats.cpp   | 262 ++++++++++++++
+ .../renderer/pipeline/pipelineExecStats.h     |  40 +++
+ .../host_gpu/renderer/pipeline/shaders.cpp    |  18 +
+ src/graphics/host_gpu/renderer/render.h       |   4 +
+ .../host_gpu/renderer/renderCompute.cpp       |  92 ++++-
+ .../presentation/window/vulkanWindow.cpp      |  15 +
+ .../shader/recompiler/ir/ResourceSnapshot.h   |   5 +-
+ .../ir/passes/ResourceMaterialization.cpp     |  98 +++++-
+ 11 files changed, 892 insertions(+), 10 deletions(-)
+ create mode 100644 src/graphics/host_gpu/renderer/pipeline/pipelineExecStats.cpp
+ create mode 100644 src/graphics/host_gpu/renderer/pipeline/pipelineExecStats.h
+
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.cpp b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+index 7ca24d19..458ccc06 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.cpp
+@@ -2719,6 +2719,231 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
+ 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+ }
+ 
++// KYTY_PARTIAL_REBUILD (default on; =0: the whole-image rebuild). A render target that a bounded
++// buffer write partly took over (KYTY_ALIAS_BYTES: e.g. a compute pass writing a transient target
++// through a buffer view, where another transient target shares the memory) was rebuilt whole: every
++// byte it still owned was tiled back into the buffer, then the whole image was detiled from it. On
++// the block rows it owns entirely that round trip leaves the image unchanged, so only the rows
++// holding a byte it no longer owns are rebuilt here: their owned bytes reach the buffer exactly as
++// before (MaterializeOwnedBytes over each band, with the tiling restricted to the band) and the
++// rows are detiled from it. The other rows keep their native contents and stay owned by the image
++// (the buffer holds stale bytes there, as before the write; readers synchronize them from the
++// image). Outside the mip tail, the 2D block families address a texel by its block row, block
++// column and offset inside the block, so a run of block rows is an independent sub-surface
++// (TryPartialUpload). Astro Bot, Pro mode: a 3840x2160 RGBA16F target whose memory also holds a
++// 1080p target written by compute moved 2 x 66 MB about every third frame.
++static bool PartialRebuildEnabled() {
++	static const bool enabled = EnvNotZero("KYTY_PARTIAL_REBUILD");
++	return enabled;
++}
++
++bool TextureCache::GetRowGeometry(const Image& image, const TextureTransfer& transfer, RowGeometry& out) {
++	if (!transfer.valid || transfer.color_transform != ColorTransform::None || transfer.tiles.size() != 1 ||
++	    transfer.regions.size() != 1) {
++		return false;
++	}
++	const auto& tile   = transfer.tiles[0];
++	const auto& region = transfer.regions[0];
++	const bool  family_bands = tile.family == TileBlockFamily::Standard256B ||
++	                          tile.family == TileBlockFamily::Standard4KB ||
++	                          tile.family == TileBlockFamily::Standard64KB ||
++	                          tile.family == TileBlockFamily::Prt64KB ||
++	                          tile.family == TileBlockFamily::RenderTarget64KB;
++	TileBlockLayout block {};
++	if (!family_bands || tile.tail || tile.depth != 1 || region.imageOffset.y != 0 || tile.tiled_size == 0 ||
++	    !TileGetBlockLayout(tile.family, tile.bytes_per_element, block) || block.block_depth != 1 ||
++	    block.block_width == 0 || block.block_height == 0 || block.block_size == 0) {
++		return false;
++	}
++	const uint32_t tiled_width = tile.tiled_width != 0 ? tile.tiled_width : tile.pitch;
++	const uint64_t row_bytes =
++	    static_cast<uint64_t>((tiled_width + block.block_width - 1) / block.block_width) * block.block_size;
++	const uint32_t rows = (tile.height + block.block_height - 1) / block.block_height;
++	if (row_bytes == 0 || rows <= 1 || static_cast<uint64_t>(rows) * row_bytes > tile.tiled_size) {
++		return false;
++	}
++	// The tiler addresses a band from its own first row. The render-target family XORs the offset
++	// inside a block with bits of the block's position (TileGetBlockXor), which repeat every
++	// `period` block rows: a band starting on a multiple of it is addressed as in the whole surface.
++	uint32_t period = 1;
++	if (tile.family == TileBlockFamily::RenderTarget64KB) {
++		const auto repeats = [&](uint32_t candidate) {
++			for (uint32_t by = 0; by < 128; by++) {
++				for (uint32_t bx = 0; bx < 8; bx++) {
++					uint32_t a = 0;
++					uint32_t b = 0;
++					if (!TileGetBlockXor(block, bx, by, a) || !TileGetBlockXor(block, bx, by % candidate, b) ||
++					    a != b) {
++						return false;
++					}
++				}
++			}
++			return true;
++		};
++		period = 0;
++		for (uint32_t candidate = 1; candidate <= 64; candidate *= 2) {
++			if (repeats(candidate)) {
++				period = candidate;
++				break;
++			}
++		}
++		if (period == 0) {
++			return false;
++		}
++	}
++	out.block      = block;
++	out.base       = image.info.data.address + tile.tiled_offset;
++	out.row_bytes  = row_bytes;
++	out.tiled_size = tile.tiled_size;
++	out.rows       = rows;
++	out.period     = period;
++	return true;
++}
++
++std::vector<TextureCache::RowBand> TextureCache::SelectRowBands(const RowGeometry& geometry,
++                                                                const std::function<bool(uint32_t)>& selected,
++                                                                uint64_t& bytes) {
++	std::vector<RowBand> bands;
++	bytes = 0;
++	for (uint32_t row = 0; row < geometry.rows;) {
++		if (!selected(row)) {
++			row++;
++			continue;
++		}
++		uint32_t end_row = row + 1;
++		while (end_row < geometry.rows && selected(end_row)) {
++			end_row++;
++		}
++		// Start on a multiple of the period (the rows added take the same round trip).
++		const uint32_t start = row - row % geometry.period;
++		if (!bands.empty() && start <= bands.back().end_row) {
++			bytes -= static_cast<uint64_t>(bands.back().end_row - bands.back().row) * geometry.row_bytes;
++			bands.back().end_row = end_row;
++		} else {
++			bands.push_back({start, end_row});
++		}
++		bytes += static_cast<uint64_t>(bands.back().end_row - bands.back().row) * geometry.row_bytes;
++		row = end_row;
++	}
++	return bands;
++}
++
++TextureCache::TextureTransfer TextureCache::BandTransfer(const TextureTransfer& full, const RowGeometry& geometry,
++                                                         std::span<const RowBand> bands, bool band_relative) {
++	TextureTransfer out;
++	out.layout          = full.layout;
++	out.color_transform = full.color_transform;
++	out.valid           = true;
++	const auto&    t            = full.tiles[0];
++	const auto&    r            = full.regions[0];
++	const auto     texel_height = std::max(full.layout.surface.texture.texel_height, 1u);
++	const uint64_t pitch_bytes  = static_cast<uint64_t>(t.pitch) * t.bytes_per_element;
++	const auto&    block        = geometry.block;
++	uint64_t       linear_total = 0;
++	for (const auto& band: bands) {
++		const uint32_t y0   = band.row * block.block_height;
++		const uint32_t y1   = std::min(band.end_row * block.block_height, t.height);
++		GpuTileInfo    part = t;
++		part.tiled_offset   = (band_relative ? 0 : t.tiled_offset) +
++		                    (band_relative ? 0 : static_cast<uint64_t>(band.row) * geometry.row_bytes);
++		part.tiled_size     = static_cast<uint64_t>(band.end_row - band.row) * geometry.row_bytes;
++		part.height         = y1 - y0;
++		part.tiled_height   = (band.end_row - band.row) * block.block_height;
++		linear_total        = Common::AlignUp(linear_total, 256);
++		part.linear_offset  = linear_total;
++		part.linear_size    = static_cast<uint64_t>(part.height) * pitch_bytes;
++		auto           copy = r;
++		const uint32_t ty0  = y0 * texel_height;
++		const uint32_t ty1  = std::min(y1 * texel_height, r.imageExtent.height);
++		copy.imageOffset.y      = static_cast<int32_t>(ty0);
++		copy.imageExtent.height = ty1 - ty0;
++		copy.bufferOffset       = linear_total;
++		linear_total += part.linear_size;
++		out.tiles.push_back(part);
++		out.regions.push_back(copy);
++	}
++	return out;
++}
++
++bool TextureCache::TryPartialRebuildOwn(ImageId id, uint64_t& uploaded) {
++	uploaded = 0;
++	auto&       image = m_slot_images[id];
++	const auto& info  = image.info;
++	const auto* owned = image.OwnedSet();
++	if (!PartialRebuildEnabled() || !AliasBytesEnabled() || owned == nullptr || owned->Empty() ||
++	    image.depth_id || image.IsCpuDirty() || image.HasKeptDirty() || !image.FullyResident() ||
++	    image.backing.image == nullptr || info.samples != 1 || image.backing.samples != 1 ||
++	    info.IsVolume() || !info.IsTiled() || info.IsDepth() ||
++	    info.metadata.compression != VideoOutCompression::Uncompressed || !m_scheduler.Active() ||
++	    m_scheduler.Current().IsInvalid()) {
++		return false;
++	}
++	const auto binding = UploadBinding(image);
++	if (binding == BindingType::DepthTarget) {
++		return false;
++	}
++	const auto  upload   = BuildTextureTransfer(image, binding, TransferDirection::Upload);
++	const auto  download = BuildDownload(image);
++	RowGeometry geometry {};
++	RowGeometry down_geometry {};
++	if (!download.valid || download.depth_target || !GetRowGeometry(image, upload, geometry) ||
++	    !GetRowGeometry(image, download.texture, down_geometry) || down_geometry.base != geometry.base ||
++	    down_geometry.row_bytes != geometry.row_bytes || down_geometry.rows != geometry.rows ||
++	    down_geometry.period != geometry.period) {
++		return false;
++	}
++	// The rows holding a byte the image no longer owns.
++	uint64_t   band_bytes = 0;
++	const auto bands      = SelectRowBands(
++        geometry,
++        [&](uint32_t row) {
++            return !owned->Contains(geometry.base + static_cast<uint64_t>(row) * geometry.row_bytes,
++                                    geometry.row_bytes);
++        },
++        band_bytes);
++	// Nothing a texel decodes from changed, or nearly everything did: the whole rebuild.
++	if (bands.empty() || band_bytes >= geometry.tiled_size - geometry.tiled_size / 4) {
++		return false;
++	}
++	const TileManager::ScratchHold scratch_hold(m_tiler);
++	for (const auto& band: bands) {
++		const GuestRange range {geometry.base + static_cast<uint64_t>(band.row) * geometry.row_bytes,
++		                        static_cast<uint64_t>(band.end_row - band.row) * geometry.row_bytes};
++		const std::span<const RowBand> one {&band, 1};
++		// The image's owned bytes of these rows reach the buffer, as in the whole rebuild.
++		ImageDownload band_download = download;
++		band_download.texture       = BandTransfer(download.texture, geometry, one, false);
++		(void)MaterializeOwnedBytes(range, id, {}, "rebuild-own-rows", nullptr, &band_download);
++		// Only this band of the buffer is obtained: its synchronization must not reach the rows the
++		// image still owns.
++		const auto [source, source_offset] = m_buffer_cache.ObtainBufferForImage(range.address, range.size);
++		if (source == nullptr) {
++			EXIT("TextureCache: failed to obtain image rebuild source\n");
++		}
++		auto part = BandTransfer(upload, geometry, one, true);
++		if (!m_tiler.DetileToImage(image, source->Handle(), source_offset, range.size, part.LinearSize(),
++		                           part.tiles, part.regions)) {
++			const auto linear = m_tiler.Detile(source->Handle(), source_offset, range.size, part.LinearSize(),
++			                                   part.tiles, ColorTransform::None);
++			for (auto& copy: part.regions) {
++				copy.bufferOffset += linear.offset;
++			}
++			image.Upload(part.regions, linear.buffer, linear.offset, linear.size);
++		}
++		uploaded += range.size;
++	}
++	static std::atomic<uint32_t> logged {0};
++	if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
++		std::printf("TextureCache: rebuilt %zu band(s) (row period %u), %llu of %llu tiled bytes, of image "
++		            "0x%llx %ux%u (KYTY_PARTIAL_REBUILD)\n",
++		            bands.size(), geometry.period, static_cast<unsigned long long>(band_bytes),
++		            static_cast<unsigned long long>(geometry.tiled_size),
++		            static_cast<unsigned long long>(info.data.address), info.extent.width, info.extent.height);
++		std::fflush(stdout);
++	}
++	return true;
++}
++
+ void TextureCache::InitializeImage(ImageId id, RefreshIntent intent) {
+ 	auto& image = m_slot_images[id];
+ 	if (image.info.data.Empty()) {
+@@ -2736,13 +2961,19 @@ void TextureCache::InitializeImage(ImageId id, RefreshIntent intent) {
+ 	}
+ 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
+ 	bool       guest_refresh = false;
++	// KYTY_PARTIAL_REBUILD: the rows of a write-claimed image holding bytes it no longer owns.
++	bool       rows_rebuilt  = false;
++	uint64_t   rows_bytes    = 0;
+ 	if (upload && AliasBytesEnabled() && !image.depth_id) {
+ 		// The rebuild reads buffer (or guest) bytes over the whole image. Bytes it still owns
+ 		// itself (a bounded buffer write took the others) reach the buffer first; a read also
+ 		// takes the bytes other images own there (a write binding usually overwrites them).
+ 		if (image.IsBufferModified() && !image.IsDefinitelyCpuDirty() &&
+ 		    image.OwnedSet() != nullptr && !image.OwnsNoBytes()) {
+-			(void)MaterializeOwnedBytes(image.live, id, {}, "rebuild-own");
++			rows_rebuilt = intent == RefreshIntent::Write && TryPartialRebuildOwn(id, rows_bytes);
++			if (!rows_rebuilt) {
++				(void)MaterializeOwnedBytes(image.live, id, {}, "rebuild-own");
++			}
+ 		}
+ 		if (intent == RefreshIntent::Read) {
+ 			(void)MaterializeOwnedBytes(image.live, {}, id, "rebuild");
+@@ -2772,7 +3003,10 @@ void TextureCache::InitializeImage(ImageId id, RefreshIntent intent) {
+ 		guest_refresh = image.ChunkTracked() && !image.IsBufferModified() &&
+ 		                !image.IsGpuModified() && !image.depth_id && binding == BindingType::Texture;
+ 		PartialUploadResult partial {};
+-		if (image.HasKeptDirty()) {
++		if (rows_rebuilt) {
++			partial.done  = true;
++			partial.bytes = rows_bytes;
++		} else if (image.HasKeptDirty()) {
+ 			// KYTY_IMAGE_GPU_KEEP: only the subresources over the replaced bytes.
+ 			partial = UploadKeptRanges(image);
+ 			if (!partial.done) {
+@@ -4998,6 +5232,70 @@ void TextureCache::CommitGpuWrite(Image& image, const WriteClaim& claim) {
+ 	MarkImageGpuModified(image);
+ }
+ 
++bool TextureCache::CopyImageRange(GuestRange source, GuestRange destination) {
++	KYTY_GPU_OP_SITE("texcache.copy_range");
++	std::scoped_lock lock {m_lock};
++	if (!m_scheduler.Active() || m_scheduler.Current().IsInvalid()) {
++		return false;
++	}
++	// The one registered colour image whose memory is exactly `range`.
++	const auto exact = [&](GuestRange range) {
++		ImageId found {};
++		for (const auto id: FindImagesInRegion(range.address, range.size, false)) {
++			const auto* image = m_slot_images.try_get(id);
++			if (image == nullptr || !image->registered || image->depth_id || image->info.data != range) {
++				continue;
++			}
++			if (found) {
++				return ImageId {};
++			}
++			found = id;
++		}
++		return found;
++	};
++	const auto source_id      = exact(source);
++	const auto destination_id = exact(destination);
++	if (!source_id || !destination_id || source_id == destination_id) {
++		return false;
++	}
++	auto&       from = m_slot_images[source_id];
++	auto&       to   = m_slot_images[destination_id];
++	const auto& a    = from.info;
++	const auto& b    = to.info;
++	// The same layout: the tiled bytes of one are the other's, texel for texel.
++	if (a.IsDepth() || b.IsDepth() || a.IsVolume() || b.IsVolume() || a.samples != 1 || b.samples != 1 ||
++	    a.extent != b.extent || a.pixel_format != b.pixel_format || a.guest_format != b.guest_format ||
++	    a.tile_mode != b.tile_mode || a.pitch != b.pitch || a.resources.levels != b.resources.levels ||
++	    a.resources.layers != b.resources.layers ||
++	    a.metadata.compression != VideoOutCompression::Uncompressed ||
++	    b.metadata.compression != VideoOutCompression::Uncompressed || from.backing.image == nullptr ||
++	    to.backing.image == nullptr || from.backing.format != to.backing.format ||
++	    from.backing.extent != to.backing.extent || from.backing.mip_levels != to.backing.mip_levels ||
++	    from.backing.layers != to.backing.layers || from.backing.samples != 1 || to.backing.samples != 1) {
++		return false;
++	}
++	// The source's native contents are the bytes the shader would read: GPU-written, every byte its
++	// own, nothing newer in memory.
++	if (!from.OwnsAllBytes() || from.IsBufferModified() || from.IsCpuDirty() || !from.FullyResident() ||
++	    !to.FullyResident() || from.info.GetColorTransform() != to.info.GetColorTransform()) {
++		return false;
++	}
++	m_scheduler.EndRendering();
++	if (!CopyImage(destination_id, source_id, "compute-copy")) {
++		static std::atomic<uint32_t> logged {0};
++		if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
++			std::printf("TextureCache: compute copy 0x%llx -> 0x%llx was not a whole lossless copy\n",
++			            static_cast<unsigned long long>(source.address),
++			            static_cast<unsigned long long>(destination.address));
++		}
++	}
++	// As a draw that writes the whole destination: its bytes are its own (taken from other images).
++	auto& written = m_slot_images[destination_id];
++	CommitGpuWrite(written, WriteClaim {});
++	TrackImageDownload(destination_id, written);
++	return true;
++}
++
+ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
+                                         uint32_t packed_clear) {
+ 	KYTY_GPU_OP_SITE("texcache.clear_from_buffer");
+@@ -5485,7 +5783,8 @@ void TextureCache::TakeOverOwnedBytes(Image& destination, Image& source) {
+ }
+ 
+ uint64_t TextureCache::MaterializeOwnedBytes(GuestRange range, ImageId only, ImageId except,
+-                                             const char* reason, Buffer* target) {
++                                             const char* reason, Buffer* target,
++                                             const ImageDownload* download) {
+ 	// Scratch buffers from the tiler stay alive until this operation's last tick (tiler.h).
+ 	const TileManager::ScratchHold scratch_hold(m_tiler);
+ 	if (!AliasBytesEnabled() || range.Empty() || !m_scheduler.Active() ||
+@@ -5558,7 +5857,26 @@ uint64_t TextureCache::MaterializeOwnedBytes(GuestRange range, ImageId only, Ima
+ 	uint64_t moved = 0;
+ 	for (auto& owner: owners) {
+ 		auto& image    = m_slot_images[owner.id];
+-		auto  transfer = BuildDownload(image);
++		auto  transfer = download != nullptr && owner.id == only ? *download : BuildDownload(image);
++		// KYTY_PARTIAL_REBUILD: tile only the block rows holding the moved ranges (the scratch keeps
++		// the buffer's bytes elsewhere, and only the moved ranges are copied back).
++		if (PartialRebuildEnabled() && transfer.valid && !transfer.depth_target &&
++		    (download == nullptr || owner.id != only)) {
++			RowGeometry geometry {};
++			if (GetRowGeometry(image, transfer.texture, geometry)) {
++				uint64_t   selected_bytes = 0;
++				const auto bands          = SelectRowBands(
++                    geometry,
++                    [&](uint32_t row) {
++                        return owner.ranges.Intersects(
++                            geometry.base + static_cast<uint64_t>(row) * geometry.row_bytes, geometry.row_bytes);
++                    },
++                    selected_bytes);
++				if (!bands.empty() && selected_bytes < geometry.tiled_size - geometry.tiled_size / 4) {
++					transfer.texture = BandTransfer(transfer.texture, geometry, bands, false);
++				}
++			}
++		}
+ 		if (!transfer.valid || !image.FullyResident() || image.backing.image == nullptr) {
+ 			// No download layout (e.g. multisampled, or a colour view of depth-tiled memory):
+ 			// the bytes stay with the image (a free drops them, as before).
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
+index b0179b1b..9aab5144 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -19,6 +19,8 @@
+ #include "graphics/host_gpu/renderer/image/tiler.h"
+ 
+ #include <array>
++#include <span>
++#include <functional>
+ #include <atomic>
+ #include <deque>
+ #include <bitset>
+@@ -176,6 +178,10 @@ public:
+ 	[[nodiscard]] ContentMark MarkContent(ImageId id);
+ 	void                      RestoreContentIfUnwritten(ImageId id, const ContentMark& mark);
+ 
++	// KYTY_COMPUTE_COPY_IMAGE: the memory of one image copied element for element onto another's,
++	// as an image copy when both ranges are exactly one image each, of the same layout, and the
++	// source holds GPU-written contents. False: nothing was recorded or changed.
++	[[nodiscard]] bool CopyImageRange(GuestRange source, GuestRange destination);
+ 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
+ 	                                        uint32_t packed_clear);
+ 	void               InvalidateMemory(uint64_t address, uint64_t size);
+@@ -429,8 +435,36 @@ private:
+ 	// destination); except: every owner but that one. Returns the bytes moved. Caller holds
+ 	// m_lock; records GPU work.
+ 	// target: the cache buffer to move the bytes into, when it covers them (a texel read's).
++	// download: the transfer to tile `only` with (a band-restricted one, TryPartialRebuildOwn).
+ 	uint64_t MaterializeOwnedBytes(GuestRange range, ImageId only, ImageId except,
+-	                               const char* reason, Buffer* target = nullptr);
++	                               const char* reason, Buffer* target = nullptr,
++	                               const ImageDownload* download = nullptr);
++	// KYTY_PARTIAL_REBUILD (default on): a write-claimed image a bounded buffer write partly took
++	// over is rebuilt only over the block rows holding bytes it no longer owns, and moving an
++	// image's owned bytes to the buffer tiles only the block rows holding them. Caller holds m_lock.
++	[[nodiscard]] bool TryPartialRebuildOwn(ImageId id, uint64_t& uploaded);
++	// The block rows of a single-subresource 2D transfer (TryPartialUpload's bands).
++	struct RowGeometry {
++		TileBlockLayout block;
++		uint64_t        base       = 0; // guest address of the first block row
++		uint64_t        row_bytes  = 0;
++		uint64_t        tiled_size = 0;
++		uint32_t        rows       = 0;
++		uint32_t        period     = 1; // band starts are multiples of it (render-target XOR)
++	};
++	struct RowBand {
++		uint32_t row     = 0;
++		uint32_t end_row = 0;
++	};
++	[[nodiscard]] static bool GetRowGeometry(const Image& image, const TextureTransfer& transfer,
++	                                         RowGeometry& out);
++	// The runs of selected rows, each start moved down to a multiple of the period.
++	[[nodiscard]] static std::vector<RowBand> SelectRowBands(const RowGeometry& geometry,
++	                                                         const std::function<bool(uint32_t)>& selected,
++	                                                         uint64_t& bytes);
++	// `full` restricted to the bands; tiled offsets relative to the first band with band_relative.
++	[[nodiscard]] static TextureTransfer BandTransfer(const TextureTransfer& full, const RowGeometry& geometry,
++	                                                  std::span<const RowBand> bands, bool band_relative);
+ 	// Whether any GPU-modified image other than `except` owns a byte of `range`.
+ 	[[nodiscard]] bool OtherImagesOwnBytes(GuestRange range, ImageId except);
+ 	// False when no image is registered on the 1 MiB pages of the range (lock-free, any thread).
+diff --git a/src/graphics/host_gpu/renderer/image/imageInfo.h b/src/graphics/host_gpu/renderer/image/imageInfo.h
+index e9efd286..7fd95eb4 100644
+--- a/src/graphics/host_gpu/renderer/image/imageInfo.h
++++ b/src/graphics/host_gpu/renderer/image/imageInfo.h
+@@ -604,6 +604,12 @@ inline constexpr std::array<VideoOutFormatPolicy, 8> VIDEO_OUT_FORMAT_POLICIES {
+ // Keep this separate: the first register word alone cannot describe a 64-bit color.
+ [[nodiscard]] inline bool DecodeColorDwordFill(vk::Format format, uint32_t packed,
+                                                vk::ClearColorValue& clear) {
++	// Zero bytes are zero in every colour format (unsigned, signed, normalized, float, sRGB, packed),
++	// and a zero clear writes zero bytes (KYTY_ZERO_FORMAT_FILL in renderCompute.cpp).
++	if (packed == 0) {
++		clear = vk::ClearColorValue {};
++		return true;
++	}
+ 	if ((format == vk::Format::eR16Sfloat || format == vk::Format::eR16Unorm) &&
+ 	    (packed & 0xffffu) != (packed >> 16u)) {
+ 		return false;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineExecStats.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineExecStats.cpp
+new file mode 100644
+index 00000000..2e4bf9f3
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineExecStats.cpp
+@@ -0,0 +1,262 @@
++#include "graphics/host_gpu/renderer/pipeline/pipelineExecStats.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cinttypes>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <string>
++#include <vector>
++
++namespace Libs::Graphics::PipelineExecStats {
++
++namespace {
++
++struct State {
++	std::atomic<bool>                                       enabled {false};
++	VkDevice                                                device          = VK_NULL_HANDLE;
++	PFN_vkGetPipelineExecutablePropertiesKHR               properties      = nullptr;
++	PFN_vkGetPipelineExecutableStatisticsKHR               statistics      = nullptr;
++	PFN_vkGetPipelineExecutableInternalRepresentationsKHR representations = nullptr;
++};
++
++State& Get() {
++	static State state;
++	return state;
++}
++
++void AppendValue(std::string& line, const VkPipelineExecutableStatisticKHR& statistic) {
++	char text[64];
++	switch (statistic.format) {
++		case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR:
++			std::snprintf(text, sizeof(text), "%u", statistic.value.b32 != VK_FALSE ? 1u : 0u);
++			break;
++		case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR:
++			std::snprintf(text, sizeof(text), "%" PRId64, statistic.value.i64);
++			break;
++		case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
++			std::snprintf(text, sizeof(text), "%" PRIu64, statistic.value.u64);
++			break;
++		case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR:
++			std::snprintf(text, sizeof(text), "%g", statistic.value.f64);
++			break;
++		default: std::snprintf(text, sizeof(text), "?"); break;
++	}
++	line += text;
++}
++
++bool StatsRequested() {
++	static const bool requested = [] {
++		const char* value = std::getenv("KYTY_PIPELINE_EXEC_STATS");
++		return value != nullptr && value[0] == '1';
++	}();
++	return requested;
++}
++
++// KYTY_PIPELINE_EXEC_IR: the guest hashes whose pipelines are captured.
++const std::vector<uint64_t>& IrHashes() {
++	static const std::vector<uint64_t> hashes = [] {
++		std::vector<uint64_t> list;
++		const char*           value = std::getenv("KYTY_PIPELINE_EXEC_IR");
++		while (value != nullptr && *value != '\0') {
++			char*      end  = nullptr;
++			const auto hash = std::strtoull(value, &end, 16);
++			if (end == value) {
++				break;
++			}
++			list.push_back(hash);
++			value = *end == ',' ? end + 1 : end;
++		}
++		return list;
++	}();
++	return hashes;
++}
++
++bool Captured(std::span<const uint64_t> guest_hashes) {
++	const auto& wanted = IrHashes();
++	return std::ranges::any_of(guest_hashes, [&](uint64_t hash) {
++		return hash != 0 && std::ranges::find(wanted, hash) != wanted.end();
++	});
++}
++
++std::vector<VkPipelineExecutableStatisticKHR> Statistics(const State& s, VkPipeline pipeline,
++                                                         uint32_t index) {
++	VkPipelineExecutableInfoKHR executable_info {};
++	executable_info.sType           = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
++	executable_info.pipeline        = pipeline;
++	executable_info.executableIndex = index;
++	uint32_t count                  = 0;
++	if (s.statistics(s.device, &executable_info, &count, nullptr) != VK_SUCCESS) {
++		return {};
++	}
++	std::vector<VkPipelineExecutableStatisticKHR> stats(count);
++	for (auto& stat: stats) {
++		stat       = {};
++		stat.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
++	}
++	if (s.statistics(s.device, &executable_info, &count, stats.data()) != VK_SUCCESS) {
++		return {};
++	}
++	stats.resize(count);
++	return stats;
++}
++
++std::string StatisticsText(const std::vector<VkPipelineExecutableStatisticKHR>& stats) {
++	std::string line;
++	for (size_t i = 0; i < stats.size(); i++) {
++		line += i == 0 ? " " : "; ";
++		line += stats[i].name;
++		line += '=';
++		AppendValue(line, stats[i]);
++	}
++	return line;
++}
++
++// Writes the statistics and internal representations of every executable of the pipeline.
++void WriteRepresentations(const State& s, VkPipeline pipeline, const char* kind,
++                          std::span<const uint64_t>                             guest_hashes,
++                          const std::vector<VkPipelineExecutablePropertiesKHR>& executables) {
++	const char* dir_env = std::getenv("KYTY_PIPELINE_EXEC_IR_DIR");
++	const std::filesystem::path dir =
++	    dir_env != nullptr && *dir_env != '\0' ? dir_env : "/tmp/kyty-exec-ir";
++	std::error_code error;
++	std::filesystem::create_directories(dir, error);
++	std::string name = kind;
++	for (const auto hash: guest_hashes) {
++		char text[24];
++		std::snprintf(text, sizeof(text), "-%016" PRIx64, hash);
++		name += text;
++	}
++	char handle[32];
++	std::snprintf(handle, sizeof(handle), "-0x%" PRIx64 ".txt",
++	              static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pipeline)));
++	name += handle;
++	const auto path = dir / name;
++	FILE*      file = std::fopen(path.c_str(), "w");
++	if (file == nullptr) {
++		return;
++	}
++	for (uint32_t index = 0; index < executables.size(); index++) {
++		std::fprintf(file, "=== executable %u: %s (subgroup %u)\n%s\nstatistics:%s\n", index,
++		             executables[index].name, executables[index].subgroupSize,
++		             executables[index].description,
++		             StatisticsText(Statistics(s, pipeline, index)).c_str());
++		VkPipelineExecutableInfoKHR executable_info {};
++		executable_info.sType           = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
++		executable_info.pipeline        = pipeline;
++		executable_info.executableIndex = index;
++		uint32_t count                  = 0;
++		if (s.representations(s.device, &executable_info, &count, nullptr) != VK_SUCCESS) {
++			continue;
++		}
++		std::vector<VkPipelineExecutableInternalRepresentationKHR> irs(count);
++		for (auto& ir: irs) {
++			ir       = {};
++			ir.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INTERNAL_REPRESENTATION_KHR;
++		}
++		if (s.representations(s.device, &executable_info, &count, irs.data()) != VK_SUCCESS) {
++			continue;
++		}
++		std::vector<std::vector<char>> storage(count);
++		for (uint32_t i = 0; i < count; i++) {
++			storage[i].resize(irs[i].dataSize + 1, '\0');
++			irs[i].pData = storage[i].data();
++		}
++		if (s.representations(s.device, &executable_info, &count, irs.data()) != VK_SUCCESS) {
++			continue;
++		}
++		for (uint32_t i = 0; i < count; i++) {
++			std::fprintf(file, "--- %s: %s\n%.*s\n", irs[i].name, irs[i].description,
++			             static_cast<int>(irs[i].dataSize), static_cast<const char*>(irs[i].pData));
++		}
++	}
++	std::fclose(file);
++	std::printf("PipelineExecIR %s 0x%" PRIx64 " -> %s\n", kind,
++	            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pipeline)), path.c_str());
++}
++
++} // namespace
++
++bool Requested() {
++	return StatsRequested() || !IrHashes().empty();
++}
++
++void OnDeviceCreated(VkDevice device) {
++	auto&      s   = Get();
++	const auto get = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
++	s.device       = device;
++	s.properties   = reinterpret_cast<PFN_vkGetPipelineExecutablePropertiesKHR>(
++        get(device, "vkGetPipelineExecutablePropertiesKHR"));
++	s.statistics   = reinterpret_cast<PFN_vkGetPipelineExecutableStatisticsKHR>(
++        get(device, "vkGetPipelineExecutableStatisticsKHR"));
++	s.representations = reinterpret_cast<PFN_vkGetPipelineExecutableInternalRepresentationsKHR>(
++	    get(device, "vkGetPipelineExecutableInternalRepresentationsKHR"));
++	const bool ok = s.properties != nullptr && s.statistics != nullptr && s.representations != nullptr;
++	s.enabled.store(ok, std::memory_order_release);
++	std::printf("PipelineExecStats: %s\n", ok ? "on (VK_KHR_pipeline_executable_properties)"
++	                                          : "entry points missing: off");
++	std::fflush(stdout);
++}
++
++bool Enabled() {
++	return Get().enabled.load(std::memory_order_acquire);
++}
++
++vk::PipelineCreateFlags Flags(std::span<const uint64_t> guest_hashes) {
++	vk::PipelineCreateFlags flags {};
++	if (!Enabled()) {
++		return flags;
++	}
++	if (StatsRequested()) {
++		flags |= vk::PipelineCreateFlagBits::eCaptureStatisticsKHR;
++	}
++	if (Captured(guest_hashes)) {
++		flags |= vk::PipelineCreateFlagBits::eCaptureStatisticsKHR |
++		         vk::PipelineCreateFlagBits::eCaptureInternalRepresentationsKHR;
++	}
++	return flags;
++}
++
++void Report(vk::Pipeline pipeline, const char* kind, std::span<const uint64_t> guest_hashes) {
++	auto& s = Get();
++	if (!Enabled() || pipeline == nullptr) {
++		return;
++	}
++	const bool capture = Captured(guest_hashes);
++	if (!StatsRequested() && !capture) {
++		return;
++	}
++	VkPipelineInfoKHR info {};
++	info.sType    = VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR;
++	info.pipeline = static_cast<VkPipeline>(pipeline);
++	uint32_t count = 0;
++	if (s.properties(s.device, &info, &count, nullptr) != VK_SUCCESS || count == 0) {
++		return;
++	}
++	std::vector<VkPipelineExecutablePropertiesKHR> executables(count);
++	for (auto& executable: executables) {
++		executable       = {};
++		executable.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
++	}
++	if (s.properties(s.device, &info, &count, executables.data()) != VK_SUCCESS) {
++		return;
++	}
++	executables.resize(count);
++	if (StatsRequested()) {
++		for (uint32_t index = 0; index < count; index++) {
++			char head[256];
++			std::snprintf(head, sizeof(head), "PipelineExecStats %s 0x%" PRIx64 " %s subgroup %u:", kind,
++			              static_cast<uint64_t>(reinterpret_cast<uintptr_t>(info.pipeline)),
++			              executables[index].name, executables[index].subgroupSize);
++			std::printf("%s%s\n", head, StatisticsText(Statistics(s, info.pipeline, index)).c_str());
++		}
++	}
++	if (capture) {
++		WriteRepresentations(s, info.pipeline, kind, guest_hashes, executables);
++	}
++	std::fflush(stdout);
++}
++
++} // namespace Libs::Graphics::PipelineExecStats
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineExecStats.h b/src/graphics/host_gpu/renderer/pipeline/pipelineExecStats.h
+new file mode 100644
+index 00000000..08b749c4
+--- /dev/null
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineExecStats.h
+@@ -0,0 +1,40 @@
++#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_PIPELINEEXECSTATS_H_
++#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_PIPELINEEXECSTATS_H_
++
++#include "graphics/host_gpu/vulkanCommon.h"
++
++#include <cstdint>
++#include <span>
++
++// KYTY_PIPELINE_EXEC_STATS=1 (diagnostic, default off): the guest's graphics and compute pipelines
++// are created with VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR, and right after creation the
++// driver's statistics of each executable (VK_KHR_pipeline_executable_properties: on RADV the
++// shader stage with its SGPRs, VGPRs, spills, scratch, subgroups per SIMD, instructions, ...) are
++// printed as one line:
++//   PipelineExecStats <kind> 0x<VkPipeline> <executable name> subgroup <n>: <stat>=<value>; ...
++// The handle is the one KYTY_GPU_OP_PROFILE prints in its pipeline column, so a run with both
++// joins a pipeline's GPU time to its register and scratch use. Capturing statistics may make the
++// driver bypass its pipeline cache, so start-up compiles take longer.
++//
++// KYTY_PIPELINE_EXEC_IR=<hex guest hash>[,<hex guest hash>...] (diagnostic, default off): the
++// pipelines with a guest shader of one of these hashes are also created with
++// VK_PIPELINE_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_KHR, and their statistics and driver
++// representations (RADV: the final NIR and the disassembly) are written to
++// KYTY_PIPELINE_EXEC_IR_DIR (default /tmp/kyty-exec-ir) as <kind>-<guest hashes>-<VkPipeline>.txt.
++// The driver compiles these pipelines without its cache.
++namespace Libs::Graphics::PipelineExecStats {
++
++// The environment switch (read once).
++[[nodiscard]] bool Requested();
++// After vkCreateDevice with the extension and its pipelineExecutableInfo feature.
++void OnDeviceCreated(VkDevice device);
++[[nodiscard]] bool Enabled();
++// The creation flags to add for a pipeline made of these guest shaders (none when disabled).
++[[nodiscard]] vk::PipelineCreateFlags Flags(std::span<const uint64_t> guest_hashes);
++// Prints the statistics of a pipeline created with Flags(guest_hashes), and writes the file of one
++// whose guest shaders KYTY_PIPELINE_EXEC_IR names.
++void Report(vk::Pipeline pipeline, const char* kind, std::span<const uint64_t> guest_hashes);
++
++} // namespace Libs::Graphics::PipelineExecStats
++
++#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_PIPELINEEXECSTATS_H_
+diff --git a/src/graphics/host_gpu/renderer/pipeline/shaders.cpp b/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
+index 4479df7f..bde7725c 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
+@@ -1,4 +1,5 @@
+ #include "common/assert.h"
++#include "graphics/host_gpu/renderer/pipeline/pipelineExecStats.h"
+ #include "common/common.h"
+ #include "common/emulatorConfig.h"
+ #include "common/logging/log.h"
+@@ -565,6 +566,16 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 	pipeline_info.basePipelineIndex       = -1;
+ 
+ 	EXIT_IF(pipeline.pipeline != nullptr);
++	// KYTY_PIPELINE_EXEC_STATS / KYTY_PIPELINE_EXEC_IR (pipelineExecStats.h): capture the driver's
++	// statistics and representations.
++	std::vector<uint64_t> guest_hashes;
++	for (const auto& stage: vertex_info) {
++		guest_hashes.push_back(stage.stage.program->shader_hash);
++	}
++	if (ps_active) {
++		guest_hashes.push_back(ps_input_info->stage.program->shader_hash);
++	}
++	pipeline_info.flags |= PipelineExecStats::Flags(guest_hashes);
+ 
+ 	if (graphics_debug_dump_enabled()) {
+ 		LOGF("PipelineTrace: vkCreateGraphicsPipelines begin VS=%" PRIu64 " PS=%" PRIu64
+@@ -624,6 +635,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+ 
+ 	EXIT_NOT_IMPLEMENTED(pipeline.pipeline == nullptr);
++	PipelineExecStats::Report(pipeline.pipeline, "gfx", guest_hashes);
+ 
+ 	if (tess_control_shader_module != nullptr) {
+ 		graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
+@@ -681,6 +693,8 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 	info.stage             = comp_shader_stage_info;
+ 	info.layout            = pipeline.pipeline_layout;
+ 	info.basePipelineIndex = -1;
++	const uint64_t guest_hash[] = {input_info.stage.program->shader_hash};
++	info.flags |= PipelineExecStats::Flags(guest_hash);
+ 
+ 	EXIT_IF(pipeline.pipeline != nullptr);
+ 
+@@ -710,11 +724,15 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 			pipeline.pipeline_layout       = nullptr;
+ 			pipeline.descriptor_set_layout = nullptr;
+ 		}
++		if (result == vk::Result::eSuccess && pipeline.pipeline != nullptr) {
++			PipelineExecStats::Report(pipeline.pipeline, "cs", guest_hash);
++		}
+ 		return;
+ 	}
+ 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+ 
+ 	EXIT_NOT_IMPLEMENTED(pipeline.pipeline == nullptr);
++	PipelineExecStats::Report(pipeline.pipeline, "cs", guest_hash);
+ }
+ 
+ } // namespace Libs::Graphics
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 012a7d27..b4d93ecf 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -1243,6 +1243,10 @@ private:
+ 	[[nodiscard]] bool TryConsumeComputeImageClear(const ShaderComputeInputInfo& input,
+ 	                                              CommandBuffer& command, uint32_t group_x,
+ 	                                              uint32_t group_y, uint32_t group_z, uint32_t mode);
++	// KYTY_COMPUTE_COPY_IMAGE (renderCompute.cpp): a copy shader between two whole images, as an image copy.
++	[[nodiscard]] bool TryConsumeComputeImageCopy(const ShaderComputeInputInfo& input,
++	                                             CommandBuffer& command, uint32_t group_x,
++	                                             uint32_t group_y, uint32_t group_z, uint32_t mode);
+ 
+ 	// KYTY_LDS_DEVICE_BUFFER: binds the LDS regions of a compute program whose LDS lives in a device
+ 	// buffer (a SharedMemory binding): one region per workgroup of `groups` (null: an indirect
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index 94444cce..d28de71a 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -171,9 +171,22 @@ bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t grou
+ 	constexpr std::array formats {
+ 	    Prospero::BufferFormat::k32UInt, Prospero::BufferFormat::k32_32UInt,
+ 	    Prospero::BufferFormat::k32_32_32UInt, Prospero::BufferFormat::k32_32_32_32UInt};
+-	if (descriptor.Stride() != element_size || descriptor.Format() != formats[fill.words - 1] ||
+-	    descriptor.SwizzleEnabled() || descriptor.IndexStride() != 0 || descriptor.AddTid() ||
+-	    descriptor.Base48() == 0) {
++	const bool raw_words =
++	    descriptor.Stride() == element_size && descriptor.Format() == formats[fill.words - 1];
++	// KYTY_ZERO_FORMAT_FILL (default on; =0 off): zero stored through any buffer format is zero
++	// bytes, so a zero fill whose elements are the format's size (stride == bytes per element) covers
++	// the range like the raw words. The PS5 fill shader stores through the render target's own format
++	// (Astro Bot's buffer_store_format_xyzw clear of 8-bit and 16-bit-float targets): without this the
++	// fill ran as a compute write, and the target was tiled back to memory and detiled every frame.
++	static const bool zero_format_fill = [] {
++		const char* value = std::getenv("KYTY_ZERO_FORMAT_FILL");
++		return value == nullptr || std::strcmp(value, "0") != 0;
++	}();
++	const auto format_bytes = Prospero::NumBytesPerElement(descriptor.Format());
++	const bool zero_formatted =
++	    zero_format_fill && fill.value == 0 && format_bytes != 0 && descriptor.Stride() == format_bytes;
++	if ((!raw_words && !zero_formatted) || descriptor.SwizzleEnabled() || descriptor.IndexStride() != 0 ||
++	    descriptor.AddTid() || descriptor.Base48() == 0) {
+ 		return false;
+ 	}
+ 	if (input.threads_num[0] == 0 || input.threads_num[0] != fill.group_stride[0] ||
+@@ -270,6 +283,74 @@ bool RenderExecutor::TryConsumeComputeImageClear(const ShaderComputeInputInfo& i
+ 	return true;
+ }
+ 
++// KYTY_COMPUTE_COPY_IMAGE (default on; =0 off): the PS5 copy shader (UniformFillKind::Copy: each
++// invocation loads the element at its index of one formatted buffer and stores it at the same index
++// of another) run over the whole of one image's memory onto another's is recorded as an image copy.
++// Run as a compute pass it read the source through a buffer view (the source image tiled back to
++// memory first) and wrote the destination's memory (detiled into it again later): Astro Bot copies a
++// 1080p RGBA16F target so every frame. The copy keeps the formatted round trip's bits for formats
++// whose conversion to and from 32-bit values is exact (all but signed normalized and NaN payloads),
++// so both buffers must have the same format.
++bool RenderExecutor::TryConsumeComputeImageCopy(const ShaderComputeInputInfo& input, CommandBuffer& command,
++                                                uint32_t group_x, uint32_t group_y, uint32_t group_z,
++                                                uint32_t mode) {
++	static const bool enabled = [] {
++		const char* value = std::getenv("KYTY_COMPUTE_COPY_IMAGE");
++		return value == nullptr || std::strcmp(value, "0") != 0;
++	}();
++	const auto& resources = *input.stage.resources;
++	const auto& fill      = resources.uniform_fill;
++	if (!enabled || fill.kind != ShaderRecompiler::IR::UniformFillKind::Copy ||
++	    fill.resource >= resources.buffers.size() || fill.value >= resources.buffers.size()) {
++		return false;
++	}
++	if (input.threads_num[0] == 0 || input.threads_num[0] != fill.group_stride[0] || input.threads_num[1] != 1 ||
++	    input.threads_num[2] != 1 || group_x == 0 || group_y != 1 || group_z != 1 ||
++	    mode != (input.dispatch_thread_dimensions ? 0x61u : 0x41u)) {
++		return false;
++	}
++	const uint64_t invocations = input.dispatch_thread_dimensions
++	                                 ? group_x
++	                                 : static_cast<uint64_t>(group_x) * input.threads_num[0];
++	const auto destination = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[fill.resource]);
++	const auto source      = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[fill.value]);
++	if (source.Format() != destination.Format() || source.Stride() != destination.Stride() ||
++	    source.NumRecords() != destination.NumRecords()) {
++		return false;
++	}
++	for (const auto* descriptor: {&source, &destination}) {
++		const auto bytes = Prospero::NumBytesPerElement(descriptor->Format());
++		if (bytes == 0 || descriptor->Stride() != bytes || descriptor->SwizzleEnabled() ||
++		    descriptor->IndexStride() != 0 || descriptor->AddTid() || descriptor->Base48() == 0 ||
++		    descriptor->NumRecords() != invocations || descriptor->GetSize() == 0) {
++			return false;
++		}
++	}
++	if (input.dispatch_thread_dimensions &&
++	    (group_x % input.threads_num[0] != 0 || input.dispatch_threads_num[0] != group_x ||
++	     input.dispatch_threads_num[1] != 1 || input.dispatch_threads_num[2] != 1)) {
++		return false;
++	}
++	const GuestRange from {source.Base48(), source.GetSize()};
++	const GuestRange to {destination.Base48(), destination.GetSize()};
++	if (!from.Valid() || !to.Valid() || ImageRangeOverlaps(from, to)) {
++		return false;
++	}
++	if (!command.GetContext().GetTextureCache().CopyImageRange(from, to)) {
++		return false;
++	}
++	static std::atomic<uint32_t> logged {0};
++	if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
++		std::printf("Compute copy 0x%016llx: image 0x%llx -> 0x%llx (%llu bytes) as an image copy "
++		            "(KYTY_COMPUTE_COPY_IMAGE)\n",
++		            static_cast<unsigned long long>(input.stage.program->shader_hash),
++		            static_cast<unsigned long long>(from.address), static_cast<unsigned long long>(to.address),
++		            static_cast<unsigned long long>(to.size));
++		std::fflush(stdout);
++	}
++	return true;
++}
++
+ // KYTY_LDS_DEVICE_BUFFER_MB (default 1024): the most memory the compute LDS device buffer may
+ // take; a direct dispatch with more workgroups than it holds runs its excess workgroups without
+ // LDS (their accesses read zero and drop writes), and says so once per shader.
+@@ -477,6 +558,11 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 		ResetBindings();
+ 		return;
+ 	}
++	if (TryConsumeComputeImageCopy(input_info, buffer, thread_group_x, thread_group_y,
++	                               thread_group_z, mode)) {
++		ResetBindings();
++		return;
++	}
+ 
+ 	if (use_thread_dimensions) {
+ 		const uint32_t old_x = thread_group_x;
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index 8fb0b95b..0fbaafca 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -33,6 +33,7 @@
+ #include "graphics/presentation/videoOut.h"
+ #include "graphics/presentation/window.h"
+ #include "graphics/presentation/window/lowLatency.h"
++#include "graphics/host_gpu/renderer/pipeline/pipelineExecStats.h"
+ #include "graphics/host_gpu/renderer/dlss.h"
+ #include "graphics/host_gpu/renderer/xess.h"
+ #include "graphics/host_gpu/renderer/frameGen.h"
+@@ -1661,6 +1662,12 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 		present_id.pNext     = const_cast<void*>(create_info.pNext);
+ 		create_info.pNext    = &present_id;
+ 	}
++	vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR executable_properties {};
++	if (HasExtension(device_extensions, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
++		executable_properties.pipelineExecutableInfo = VK_TRUE;
++		executable_properties.pNext                  = const_cast<void*>(create_info.pNext);
++		create_info.pNext                            = &executable_properties;
++	}
+ 	// ASTROHYBRID_LOW_LATENCY with VK_AMD_anti_lag (lowLatency.h): vkAntiLagUpdateAMD needs the feature.
+ 	vk::PhysicalDeviceAntiLagFeaturesAMD anti_lag {};
+ 	g_anti_lag_enabled = false;
+@@ -2515,6 +2522,11 @@ void WindowContext::CreateVulkan() {
+ 				}
+ 			}
+ 		}
++		// KYTY_PIPELINE_EXEC_STATS (pipelineExecStats.h): the drivers' per-pipeline statistics.
++		if (PipelineExecStats::Requested() &&
++		    HasExtension(available_extensions, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
++			device_extensions.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
++		}
+ 		// ASTROHYBRID_LOW_LATENCY (lowLatency.h): VK_NV_low_latency2 with present IDs, or
+ 		// VK_AMD_anti_lag.
+ 		switch (LowLatency::WantExtensions(HasExtension(available_extensions, VK_NV_LOW_LATENCY_2_EXTENSION_NAME),
+@@ -2563,6 +2575,9 @@ void WindowContext::CreateVulkan() {
+ 	} else if (g_anti_lag_enabled) {
+ 		LowLatency::OnDeviceCreated(static_cast<VkDevice>(graphic_ctx.device), LowLatency::Extensions::AmdAntiLag);
+ 	}
++	if (HasExtension(device_extensions, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
++		PipelineExecStats::OnDeviceCreated(static_cast<VkDevice>(graphic_ctx.device));
++	}
+ 	FrameGen::OnDeviceReady();
+ 	Xess::OnDeviceReady(static_cast<VkInstance>(graphic_ctx.instance),
+ 	                    static_cast<VkPhysicalDevice>(graphic_ctx.physical_device),
+diff --git a/src/graphics/shader/recompiler/ir/ResourceSnapshot.h b/src/graphics/shader/recompiler/ir/ResourceSnapshot.h
+index 4734fa07..a16f4319 100644
+--- a/src/graphics/shader/recompiler/ir/ResourceSnapshot.h
++++ b/src/graphics/shader/recompiler/ir/ResourceSnapshot.h
+@@ -16,7 +16,10 @@ struct DescriptorValue {
+ 	}
+ };
+ 
+-enum class UniformFillKind { None, Buffer, Image };
++// Copy (KYTY_COMPUTE_COPY_IMAGE, renderCompute.cpp): every invocation loads one formatted element
++// of a buffer and stores it unchanged at the same index of another; resource is the destination
++// buffer and value the source buffer (no runtime value).
++enum class UniformFillKind { None, Buffer, Image, Copy };
+ 
+ struct UniformFill {
+ 	UniformFillKind          kind         = UniformFillKind::None;
+diff --git a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+index 00f62078..645c8373 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp
+@@ -1129,6 +1129,95 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
+ 	return result;
+ }
+ 
++// The PS5 copy shader (v_lshl_add_u32 v4, s8, 6, v0; buffer_load_format_xyzw v[0:3], v4, s[0:3], 0
++// idxen; buffer_store_format_xyzw v[0:3], v4, s[4:7], 0 idxen): one formatted load from a buffer and
++// one store of the loaded value at the same element index of another, that index being the global
++// invocation index, over the whole dispatch. Nothing else reads or writes memory.
++static UniformFillPlan AnalyzeUniformCopy(const Program& program) {
++	if (program.stage != ShaderType::Compute || program.blocks.empty() ||
++	    program.blocks.size() != program.block_info.size() || program.info.uses_dma ||
++	    !program.info.samplers.empty() || !program.info.images.empty() || program.info.buffers.size() != 2) {
++		return {};
++	}
++	std::unordered_set<uint32_t> visited;
++	uint32_t                     index = 0;
++	const Inst*                  store = nullptr;
++	const Inst*                  load  = nullptr;
++	for (;;) {
++		if (!visited.insert(index).second) return {};
++		for (const auto& inst: *program.blocks[index]) {
++			if (AddressOpcodeInfoOf(inst.GetOpcode()).access != AddressAccess::None) return {};
++			const auto access = BufferAccessOf(inst.GetOpcode());
++			if (access == BufferAccess::Read) {
++				if (load != nullptr || inst.GetOpcode() != ValueOpcode::LoadBufferU32x4) return {};
++				load = &inst;
++				continue;
++			}
++			if (!inst.MayHaveSideEffects()) continue;
++			if (store != nullptr || inst.GetOpcode() != ValueOpcode::StoreBufferU32x4) return {};
++			store = &inst;
++		}
++		const auto& term = program.block_info[index].terminator;
++		if (term.kind == CFG::TerminatorKind::Return) break;
++		if (term.kind != CFG::TerminatorKind::Branch) return {};
++		const auto next = std::ranges::find(program.block_info, term.true_block, &BlockInfo::id);
++		if (next == program.block_info.end()) return {};
++		index = static_cast<uint32_t>(next - program.block_info.begin());
++	}
++	if (store == nullptr || load == nullptr || visited.size() != program.blocks.size()) return {};
++	const auto& store_memory = program.memory_info.at(store->Flags<MemoryFlags>().index);
++	const auto& load_memory  = program.memory_info.at(load->Flags<MemoryFlags>().index);
++	if (store_memory.resource == load_memory.resource ||
++	    store_memory.resource >= program.info.buffers.size() ||
++	    load_memory.resource >= program.info.buffers.size()) {
++		return {};
++	}
++	for (const auto* memory: {&store_memory, &load_memory}) {
++		if (!memory->formatted || memory->typed || !memory->idxen || memory->offen || memory->offset != 0 ||
++		    memory->data_bits != 32 || memory->data_dwords != 4) {
++			return {};
++		}
++	}
++	const auto& source      = program.info.buffers[load_memory.resource];
++	const auto& destination = program.info.buffers[store_memory.resource];
++	if (!source.read || source.written || source.atomic || destination.read || !destination.written ||
++	    destination.atomic) {
++		return {};
++	}
++	if (store->Arg(2).Resolve() != Value(0u) || store->Arg(3).Resolve() != Value(0u) ||
++	    load->Arg(2).Resolve() != Value(0u) || load->Arg(3).Resolve() != Value(0u)) {
++		return {};
++	}
++	const Value guard = store->Arg(5).Resolve();
++	if (!IsFullDispatchPredicate(guard) || !IsFullDispatchPredicate(load->Arg(4).Resolve())) return {};
++	const auto store_index = FillIndex(store->Arg(1), 0, guard);
++	const auto load_index  = FillIndex(load->Arg(1), 0, guard);
++	if (!store_index || !load_index || *store_index != *load_index || (*store_index)[0] != 0 ||
++	    (*store_index)[1] != 1 || (*store_index)[2] == 0) {
++		return {};
++	}
++	// The stored vector is the loaded one: the load itself, or its four components in order.
++	const Value data = store->Arg(4).Resolve();
++	const auto* data_inst = data.TryInstruction();
++	bool        same = data_inst == load;
++	if (!same && data_inst != nullptr && data_inst->GetOpcode() == ValueOpcode::CompositeConstructU32x4) {
++		same = true;
++		for (uint32_t i = 0; i < 4 && same; ++i) {
++			const auto* part = data_inst->Arg(i).Resolve().TryInstruction();
++			same = part != nullptr && part->GetOpcode() == ValueOpcode::CompositeExtractU32x4 &&
++			       part->Arg(0).Resolve().TryInstruction() == load && part->Arg(1).Resolve() == Value(i);
++		}
++	}
++	if (!same) return {};
++	UniformFillPlan result;
++	result.fill.kind            = UniformFillKind::Copy;
++	result.fill.resource        = store_memory.resource;
++	result.fill.value           = load_memory.resource;
++	result.fill.words           = 4;
++	result.fill.group_stride[0] = static_cast<uint32_t>((*store_index)[2]);
++	return result;
++}
++
+ ResourcePlan ExtractResourcePlan(const Program& program) {
+ 	ResourcePlan plan;
+ 	plan.stage                      = program.stage;
+@@ -1197,6 +1286,9 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
+ 		block.condition = Clone(block.condition);
+ 	}
+ 	plan.uniform_fill = AnalyzeUniformFill(program);
++	if (plan.uniform_fill.fill.kind == UniformFillKind::None) {
++		plan.uniform_fill = AnalyzeUniformCopy(program);
++	}
+ 	for (uint32_t i = 0; i < plan.uniform_fill.fill.words; ++i) {
+ 		plan.uniform_fill.values[i] = Clone(plan.uniform_fill.values[i]);
+ 	}
+@@ -1306,7 +1398,11 @@ static bool MaterializeResourcesImpl(const ResourcePlan& program, const SrtRunti
+ 		const auto& fill = program.uniform_fill;
+ 		const auto words = fill.fill.words;
+ 		std::array<uint32_t, 4> stored {};
+-		bool uniform_fill = words != 0;
++		// A copy has no runtime value (UniformFillKind::Copy).
++		bool uniform_fill = words != 0 && fill.fill.kind != UniformFillKind::Copy;
++		if (fill.fill.kind == UniformFillKind::Copy) {
++			snapshot.uniform_fill = fill.fill;
++		}
+ 		for (uint32_t i = 0; i < words && uniform_fill; ++i) {
+ 			uniform_fill = clean.Evaluate(fill.values[i], stored[i]) && stored[i] == stored[0];
+ 		}
+-- 
+2.0
+

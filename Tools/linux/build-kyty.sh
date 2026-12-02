@@ -25,6 +25,10 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 SRC=${KYTY_SRC:-"$ROOT/Tools/KytyPS5-jetsku"}
 BUILD=$(realpath -m "${1:-$ROOT/Build/kyty-clang}")
+# kyty_gpu.so is a startup dependency of the game (it already carries STATIC_TLS), so its
+# thread-locals can use the initial-exec model: a %fs-relative load instead of a __tls_get_addr
+# call per access (~1% of the command processor). KYTY_TLS_MODEL=global-dynamic restores the default.
+TLS_MODEL="-ftls-model=${KYTY_TLS_MODEL:-initial-exec}"
 CC=${CC:-clang}
 CXX=${CXX:-clang++}
 
@@ -67,8 +71,8 @@ cmake -S "$SRC" -B "$BUILD" -G Ninja "${PGO_ARGS[@]}" \
   -DCMAKE_C_COMPILER="$CC" \
   -DCMAKE_CXX_COMPILER="$CXX" \
   -DCMAKE_POSITION_INDEPENDENT_CODE=OFF \
-  -DCMAKE_C_FLAGS="-O3 -fPIC" \
-  -DCMAKE_CXX_FLAGS="-O3 -fPIC" \
+  -DCMAKE_C_FLAGS="-O3 -fPIC $TLS_MODEL" \
+  -DCMAKE_CXX_FLAGS="-O3 -fPIC $TLS_MODEL" \
   -DKYTY_BUILD_LAUNCHER=OFF \
   -DKYTY_CP_DIAGNOSTICS="${KYTY_CP_DIAGNOSTICS:-OFF}" \
   -DKYTY_BUILD_ORIGIN=Source \

@@ -269,6 +269,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         # Run Kyty's upload DMA on an async compute queue (Linux patch 0004): RADV exposes no
         # transfer-only queue, so it was off on AMD. ~+7% at 4K. KYTY_UPLOAD_DMA_COMPUTE=0 (or --env) opts out.
         env.setdefault("KYTY_UPLOAD_DMA_COMPUTE", "1")
+        # The command processor takes the render lock around every draw: with the asymmetric lock
+        # (Linux: membarrier, Kyty patch 0017) its side is a plain store. ~+1.4% in Sky Garden, Pro
+        # mode, which is bound by that thread. KYTY_RENDER_LOCK_ASYMMETRIC=0 (or --env) opts out.
+        env.setdefault("KYTY_RENDER_LOCK_ASYMMETRIC", "1")
+        # 128 draws prepared ahead instead of 32: the slow preparations finish before the command
+        # processor reaches them (its wait for them 1.18 -> 0.87 ms per frame, ~+1.3%).
+        env.setdefault("KYTY_DRAW_PREP_WINDOW", "128")
         # The DualSense trigger-effect state AnyPS5's libScePad computes from the game's effect and
         # the trigger's travel (patch 0024). Astro Bot ignores trigger actions while the state reads 0
         # (the frog gloves' punch, for one), and the library answers 0 unless this is 1. The Windows

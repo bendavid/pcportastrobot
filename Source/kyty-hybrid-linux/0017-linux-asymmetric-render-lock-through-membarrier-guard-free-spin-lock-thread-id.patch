@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Tue, 1 Dec 2026 21:00:00 +0100
+Subject: [PATCH] linux: asymmetric render lock through membarrier; guard-free
+ spin lock thread id
+
+The command processor takes the render lock around every draw and
+dispatch. KYTY_RENDER_LOCK_ASYMMETRIC=1, its owner fast path (a plain
+store unless a requester waits), was Windows only: it needs a
+process-wide store flush. On Linux that is
+membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED), registered once when the
+GPU thread becomes the owner (logged; the fast path stays off when the
+kernel lacks it).
+
+TrackingSpinLock's thread id was a function-local thread_local with a
+dynamic initializer, so every lock and unlock went through its
+initialisation guard. It is now zero-initialised and filled on first use.
+
+Astro Bot, Pro mode + FSR 4, uncapped, bound by the command processor
+(4-run means): 66.45 fps before; 67.36 with this and an initial-exec
+TLS build; 68.31 with the asymmetric lock on.
+---
+ src/graphics/host_gpu/regionManager.h         |  7 ++++-
+ .../host_gpu/renderer/renderContext.cpp       | 30 +++++++++++++++++--
+ 2 files changed, 33 insertions(+), 4 deletions(-)
+
+diff --git a/src/graphics/host_gpu/regionManager.h b/src/graphics/host_gpu/regionManager.h
+index 36331355..c2745c25 100644
+--- a/src/graphics/host_gpu/regionManager.h
++++ b/src/graphics/host_gpu/regionManager.h
+@@ -80,7 +80,12 @@ private:
+ 		    static_cast<uint32_t>(pthread_mach_thread_np(pthread_self()));
+ 		return tid;
+ #elif defined(__linux__)
+-		static thread_local const uint32_t tid = static_cast<uint32_t>(::syscall(SYS_gettid));
++		// Zero-initialised and filled on first use: no thread_local initialisation guard on the
++		// lock's hot path (a thread id is never 0).
++		static thread_local uint32_t tid = 0;
++		if (tid == 0) [[unlikely]] {
++			tid = static_cast<uint32_t>(::syscall(SYS_gettid));
++		}
+ 		return tid;
+ #else
+ 		EXIT("region tracking thread identity is unsupported on this platform\n");
+diff --git a/src/graphics/host_gpu/renderer/renderContext.cpp b/src/graphics/host_gpu/renderer/renderContext.cpp
+index 0adaebd0..2b9ac9ac 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.cpp
++++ b/src/graphics/host_gpu/renderer/renderContext.cpp
+@@ -29,17 +29,38 @@
+ #if defined(_WIN32)
+ #include <windows.h>
+ #endif
++#if defined(__linux__)
++#include <linux/membarrier.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
+ 
+ namespace Libs::Graphics {
+ 
+ namespace {
+ 
+ // KYTY_RENDER_LOCK_ASYMMETRIC (RenderMutex): whether the owner's fast path is used. Requires the
+-// process-wide store flush.
++// process-wide store flush: FlushProcessWriteBuffers on Windows, on Linux
++// membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED), which runs a full memory barrier on every CPU
++// running a thread of this process before it returns (registered once here).
+ bool RenderLockAsymmetric() {
+-#if defined(_WIN32)
++#if defined(_WIN32) || defined(__linux__)
+ 	const auto* value = std::getenv("KYTY_RENDER_LOCK_ASYMMETRIC");
+-	return value != nullptr && std::strcmp(value, "1") == 0;
++	if (value == nullptr || std::strcmp(value, "1") != 0) {
++		return false;
++	}
++#endif
++#if defined(_WIN32)
++	return true;
++#elif defined(__linux__)
++	static const bool registered = [] {
++		const bool ok = ::syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0;
++		std::printf("RenderMutex: asymmetric owner lock %s\n",
++		            ok ? "on (membarrier private expedited)" : "off: membarrier unavailable");
++		std::fflush(stdout);
++		return ok;
++	}();
++	return registered;
+ #else
+ 	return false;
+ #endif
+@@ -48,6 +69,9 @@ bool RenderLockAsymmetric() {
+ void FlushOtherProcessorsStores() {
+ #if defined(_WIN32)
+ 	::FlushProcessWriteBuffers();
++#elif defined(__linux__)
++	// Only reached with the fast path on, so the registration above succeeded.
++	(void)::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0);
+ #endif
+ }
+ 
+-- 
+2.0
+

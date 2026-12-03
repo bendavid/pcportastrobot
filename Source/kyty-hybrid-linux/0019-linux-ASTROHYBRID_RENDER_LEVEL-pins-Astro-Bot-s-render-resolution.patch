@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Tue, 1 Dec 2026 23:00:00 +0100
+Subject: [PATCH] linux: ASTROHYBRID_RENDER_LEVEL pins Astro Bot's render
+ resolution
+
+ASTROHYBRID_RENDER_LEVEL=<0..4> (a render height 1080, 1368, 1872 or
+2160 selects its level too; unset or "auto": the game's dynamic
+resolution, as before). The present loop writes the engine's own debug
+settings "Fixed Resolution" and "Resolution (Fixed)" (EU 01.018: eboot
+0xf372cf8 points to the settings object, +0x308ad5 fixed, +0x3093b0
+level) and writes them again whenever the game changed them.
+- The object is checked before the first write: the pointer and the
+  fields are read without faulting (process_vm_readv; VirtualQuery on
+  Windows) and every value must be in its range. The search gives up
+  after 240 tries.
+- ASTROHYBRID_RENDER_SETTINGS_ADDR overrides the pointer's address.
+- One "Render resolution: ..." line when the level is first fixed.
+
+Levels, measured live in Pro mode (render size; every level is upscaled
+to 3840x2160): 0 1920x1080, 1 and 2 2432x1368, 3 3328x1872,
+4 3840x2160. In base mode levels 0 and 1 are upscaled to 2432x1368 only.
+
+Left alone, the game's dynamic resolution raised the render size as the
+GPU got faster: Sky Garden in Pro mode rendered 1920x1080 at 57-62 fps
+and now 2432x1368 to 3328x1872 at 71 fps.
+
+Astro Bot, Sky Garden, Pro mode + FSR 4, uncapped, level 0 against the
+dynamic resolution:
+- frame generation with a 3840x2160 swapchain: 62.0 -> 66.6 rendered
+  fps (2 runs each);
+- no frame generation: 71.5 -> 73.0 fps (3 runs each), bound by the
+  command processor.
+With level 0 set from startup, every captured frame rendered at
+1920x1080, and FSR 4 created its context for 1920x1080 -> 3840x2160.
+The picture was not checked by eye.
+---
+ src/graphics/presentation/videoOut.cpp | 149 ++++++++++++++++++++++++-
+ 1 file changed, 148 insertions(+), 1 deletion(-)
+
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+index 35f7db92..b208060f 100644
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -52,6 +52,11 @@
+ #include <thread>
+ #include <vector>
+ 
++#if defined(__linux__)
++#include <sys/uio.h>
++#include <unistd.h>
++#endif
++
+ namespace Libs::Graphics {
+ struct GraphicContext;
+ } // namespace Libs::Graphics
+@@ -1020,6 +1025,145 @@ void UpdateGameStep(GameStep& step, uint64_t now, uint64_t frequency, uint32_t l
+ 	*step.us  = static_cast<uint64_t>(1000000.0 / rate);
+ }
+ 
++// Copies `size` bytes of this process at `address`. False, without faulting, when they cannot be
++// read (nothing mapped there, or no access).
++bool ReadOwnMemory(uint64_t address, void* out, size_t size) {
++#if defined(_WIN32)
++	MEMORY_BASIC_INFORMATION info {};
++	if (VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) != sizeof(info) ||
++	    info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
++	    address + size > reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize) {
++		return false;
++	}
++	std::memcpy(out, reinterpret_cast<const void*>(address), size);
++	return true;
++#elif defined(__linux__)
++	const iovec local {out, size};
++	const iovec remote {reinterpret_cast<void*>(address), size};
++	return ::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size);
++#else
++	(void)address;
++	(void)out;
++	(void)size;
++	return false;
++#endif
++}
++
++struct RenderLevel {
++	bool     parsed  = false;
++	bool     dead    = false;
++	int32_t  level   = -1;
++	uint32_t wait    = 0; // flips until the next look for the settings object
++	uint32_t misses  = 0;
++	uint32_t rewrites = 0;
++	uint8_t* fixed   = nullptr;
++	int32_t* choice  = nullptr;
++};
++
++// ASTROHYBRID_RENDER_LEVEL=<0..4> (default: unset or "auto", the game's dynamic resolution): pins
++// Astro Bot's render resolution with the engine's own debug settings "Fixed Resolution" and
++// "Resolution (Fixed)" (EU 01.018: eboot 0xf372cf8 points to the settings object; +0x308ad5 u8
++// fixed, +0x3093b0 i32 level, +0x3093bc i32 minimum level, +0x308adf u8 Pro mode; image +0x400000).
++// The levels' render sizes:
++//   0: 1920x1080   1, 2: 2432x1368   3: 3328x1872   4: 3840x2160
++// In Pro mode every level's temporal upscale (PSSR: FSR with ASTROHYBRID_FSR) outputs 3840x2160;
++// in base mode levels 0 and 1 output 2432x1368. A render height (1080, 1368, 1872, 2160) selects
++// its level too. Left alone, the game's dynamic resolution moves between the levels with the load:
++// Sky Garden in Pro mode rendered 1920x1080 at 57-62 fps and, once the GPU had room, 2432x1368 to
++// 3328x1872 at 71 fps. Level 0 there: 62 -> 67 fps with frame generation at 3840x2160, 71 -> 73 without.
++// Every flip checks the two settings and writes them again when the game changed them (they take
++// effect within a few frames, in a level too). ASTROHYBRID_RENDER_SETTINGS_ADDR overrides the
++// pointer's address; the object is checked first (readable, every value in its range).
++void UpdateRenderLevel(RenderLevel& state) {
++	static constexpr const char* SIZES[] = {"1920x1080", "2432x1368", "2432x1368", "3328x1872",
++	                                        "3840x2160"};
++	if (!state.parsed) {
++		state.parsed      = true;
++		const char* value = std::getenv("ASTROHYBRID_RENDER_LEVEL");
++		if (value == nullptr || value[0] == '\0' || std::strcmp(value, "auto") == 0) {
++			state.dead = true;
++			return;
++		}
++		char*      end    = nullptr;
++		const long number = std::strtol(value, &end, 10);
++		if (end != value && *end == '\0') {
++			switch (number) {
++				case 0:
++				case 1:
++				case 2:
++				case 3:
++				case 4: state.level = static_cast<int32_t>(number); break;
++				case 1080: state.level = 0; break;
++				case 1368: state.level = 2; break;
++				case 1872: state.level = 3; break;
++				case 2160: state.level = 4; break;
++				default: break;
++			}
++		}
++		if (state.level < 0) {
++			state.dead = true;
++			std::printf("Render resolution: ASTROHYBRID_RENDER_LEVEL=%s is not a level (0-4), a render "
++			            "height (1080, 1368, 1872, 2160) or auto; the game's dynamic resolution stays\n",
++			            value);
++			std::fflush(stdout);
++			return;
++		}
++	}
++	if (state.dead) {
++		return;
++	}
++	if (state.fixed == nullptr) {
++		if (state.wait != 0) {
++			state.wait--;
++			return;
++		}
++		const char* custom  = std::getenv("ASTROHYBRID_RENDER_SETTINGS_ADDR");
++		const auto  pointer = custom != nullptr ? std::strtoull(custom, nullptr, 0) : 0xF772CF8ull;
++		uint64_t    object  = 0;
++		uint8_t     fixed   = 0;
++		uint8_t     pro     = 0;
++		int32_t     levels[4] {}; // level, two unknown values, minimum level
++		const bool  readable =
++		    ReadOwnMemory(pointer, &object, sizeof(object)) && object != 0 && (object & 7u) == 0 &&
++		    ReadOwnMemory(object + 0x308AD5u, &fixed, sizeof(fixed)) &&
++		    ReadOwnMemory(object + 0x308ADFu, &pro, sizeof(pro)) &&
++		    ReadOwnMemory(object + 0x3093B0u, levels, sizeof(levels));
++		if (!readable || fixed > 1 || pro > 1 || levels[0] < 0 || levels[0] > 4 || levels[3] < 0 ||
++		    levels[3] > 4) {
++			// The engine creates its settings during startup; another game version has something
++			// else at this address.
++			if (++state.misses >= 240) {
++				state.dead = true;
++				std::printf("Render resolution: no engine settings behind 0x%llx (%s), "
++				            "ASTROHYBRID_RENDER_LEVEL ignored\n",
++				            static_cast<unsigned long long>(pointer),
++				            !readable ? "not readable" : "values out of range");
++				std::fflush(stdout);
++				return;
++			}
++			state.wait = 30;
++			return;
++		}
++		state.fixed  = reinterpret_cast<uint8_t*>(object + 0x308AD5u);
++		state.choice = reinterpret_cast<int32_t*>(object + 0x3093B0u);
++		std::printf("Render resolution: level %d (%s) fixed in the game's settings at 0x%llx (%s mode; "
++		            "the game had %s level %d)%s\n",
++		            state.level, SIZES[state.level], static_cast<unsigned long long>(object),
++		            pro != 0 ? "Pro" : "base", fixed != 0 ? "fixed" : "dynamic resolution, start", levels[0],
++		            pro == 0 && state.level < 2 ? "; base mode upscales this level to 2432x1368 only" : "");
++		std::fflush(stdout);
++	} else if (*state.fixed == 1 && *state.choice == state.level) {
++		return;
++	} else if (state.rewrites < 3) {
++		state.rewrites++;
++		std::printf("Render resolution: the game set fixed %u level %d; level %d written again\n",
++		            static_cast<unsigned>(*state.fixed), *state.choice, state.level);
++		std::fflush(stdout);
++	}
++	*state.choice = state.level;
++	*state.fixed  = 1;
++}
++
+ } // namespace
+ 
+ const char* FrameLimitLabel() {
+@@ -1074,12 +1218,14 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 	uint32_t previous_limit = FRAME_LIMIT_DISABLED;
+ 	uint64_t next_flip = 0;
+ 
+-	GameStep game_step;
++	GameStep    game_step;
++	RenderLevel render_level;
+ 	const auto flip = [&](uint32_t limit) {
+ 		if (limit == 0) {
+ 			const bool flipped = m_flip_queue.Flip(0);
+ 			if (flipped) {
+ 				UpdateGameStep(game_step, Common::Timer::QueryPerformanceCounter(), frequency, 0);
++				UpdateRenderLevel(render_level);
+ 			}
+ 			return flipped;
+ 		}
+@@ -1093,6 +1239,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 		                        now - next_flip <= frequency / 1000;
+ 		next_flip = (on_cadence ? next_flip : now) + (frequency + limit - 1) / limit;
+ 		UpdateGameStep(game_step, now, frequency, limit);
++		UpdateRenderLevel(render_level);
+ 		return true;
+ 	};
+ 
+-- 
+2.0
+

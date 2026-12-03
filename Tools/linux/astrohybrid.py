@@ -296,6 +296,15 @@ def cmd_run(args: argparse.Namespace) -> int:
     for name, value in args.env:
         env[name] = value
     if args.hybrid:
+        # Pro mode renders 1920x1080 and PSSR (FSR) upscales it to 3840x2160, as on the console: the
+        # game's fixed-resolution level 0 (Kyty patch 0019). Left to its dynamic resolution the game
+        # raises the render size with the GPU's headroom (2432x1368 to 3328x1872 in Sky Garden). Fixed:
+        # 62 -> 67 rendered fps with frame generation at 3840x2160, 71.5 -> 73 without (FSR 4, uncapped).
+        # ASTROHYBRID_RENDER_LEVEL=auto (or --env) restores the dynamic resolution; 1-4 pick 2432x1368,
+        # 2432x1368, 3328x1872 or 3840x2160. Base mode keeps its dynamic resolution: its level 0 is
+        # upscaled to 2432x1368 only.
+        if env.get("ASTROHYBRID_PRO") == "1":
+            env.setdefault("ASTROHYBRID_RENDER_LEVEL", "0")
         configure_hybrid_cache(env)
     log(f"== launching {binary}" + (" (hybrid)" if args.hybrid else ""))
     # Negative niceness (higher priority) needs privileges; without them the game

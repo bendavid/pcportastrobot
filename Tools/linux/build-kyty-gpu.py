@@ -145,6 +145,11 @@ def main() -> int:
         else:
             resolved_libraries.append(str(build / path))
 
+    # KYTY_BOLT_LINK=1: a binary llvm-bolt can rewrite (Tools/linux/bolt-kyty.sh): its symbol table
+    # kept and the static relocations emitted, so BOLT can move code and fix every reference.
+    if os.environ.get("KYTY_BOLT_LINK", "0") not in ("", "0"):
+        link_flags = [flag for flag in link_flags if flag not in ("-Wl,--strip-all", "-s", "-g")]
+        link_flags.append("-Wl,--emit-relocs")
     # KYTY_EXTRA_OBJS: colon-separated extra objects (build-kyty.sh's PGO dump thread).
     extra_objs = [o for o in os.environ.get("KYTY_EXTRA_OBJS", "").split(":") if o]
     output = out / "kyty_gpu.so"

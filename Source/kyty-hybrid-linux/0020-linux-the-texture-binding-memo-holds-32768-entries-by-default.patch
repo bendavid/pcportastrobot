@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Wed, 2 Dec 2026 00:00:00 +0100
+Subject: [PATCH] linux: the texture binding memo holds 32768 entries by
+ default
+
+The memo's default size was 4096 direct-mapped entries
+(ASTROHYBRID_OPT_2=1 raised it to 32768). Sky Garden binds more distinct
+textures per frame than 4096 entries hold, so draws that start a new
+structure lost their entries and resolved their textures from scratch
+every frame. The default is now 32768 (~31 MiB of host RAM, no VRAM).
+KYTY_TEXTURE_MEMO_SLOTS still overrides it; 4096 restores the old size.
+
+Texture sets recur quickly, so the larger table keeps them: of the
+~2,790 structure-starting draws per frame in Sky Garden, 77% bind a
+texture set of the previous frame and 97% one of the last two
+(KYTY_CP_REPEAT_TRACE, 40-frame bursts).
+
+Astro Bot, Pro mode + FSR 4, 1920x1080 render level, uncapped, bound by
+the command processor:
+- Sky Garden: 72.3 -> 73.6 fps (5 runs each, set through the variable),
+  commit 9.40 -> 9.15 ms per frame; in the build with this default,
+  73.6 against 71.6 fps with KYTY_TEXTURE_MEMO_SLOTS=4096 (2 runs each);
+- Creamy Canyon: 92.1 -> 93.1 fps (2 runs each);
+- 131072 entries were no better than 32768 (73.2 fps, 3 runs).
+KYTY_XFRAME_REUSE=1 on top of the larger memo lost 2% (70.9 fps), as its
+own notes found; it stays off.
+---
+ .../renderer/pipeline/textureBindingMemo.cpp        | 13 ++++++-------
+ .../host_gpu/renderer/pipeline/textureBindingMemo.h | 12 ++++++------
+ 2 files changed, 12 insertions(+), 13 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
+index 4b910118..cf727a9c 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.cpp
+@@ -1,6 +1,5 @@
+ #include "graphics/host_gpu/renderer/pipeline/textureBindingMemo.h"
+ 
+-#include "common/astroHybrid.h"
+ #include "common/assert.h"
+ #include "common/onceValue.h"
+ #include "common/profiler.h"
+@@ -113,14 +112,14 @@ void TextureBindingMemo::ReportRevalidateMismatch() {
+ 	}
+ }
+ 
+-// ASTROHYBRID_OPT_2=1 (startup, default 0): the memo defaults to 32768 entries (~31 MiB host RAM,
+-// no VRAM) instead of 4096. Sky Garden binds more distinct textures per frame than 4096 entries
+-// hold, so run-start draws (~24% of draws, ~18 us each against ~5 us for a continuation) resolve
+-// their ~11 textures from scratch every frame. An explicit KYTY_TEXTURE_MEMO_SLOTS still wins.
+-// =0 or unset: the original default (4096).
++// The memo holds 32768 entries by default (~31 MiB host RAM, no VRAM); it was 4096, which
++// ASTROHYBRID_OPT_2=1 raised to this. Sky Garden binds more distinct textures per frame than 4096
++// entries hold, so run-start draws (~24% of draws, ~18 us each against ~5 us for a continuation)
++// resolved their ~11 textures from scratch every frame. An explicit KYTY_TEXTURE_MEMO_SLOTS wins
++// (4096 restores the old size).
+ uint32_t TextureBindingMemo::SlotCount() {
+ 	static const uint32_t slots = [] {
+-		const uint32_t fallback = AstroHybrid::Opt2() ? 32768u : 4096u;
++		const uint32_t fallback = 32768u;
+ 		const auto*    value    = std::getenv("KYTY_TEXTURE_MEMO_SLOTS");
+ 		const auto     count = value != nullptr && value[0] != '\0' ? std::strtoul(value, nullptr, 10) : 0ul;
+ 		return count >= 64 && count <= (1ul << 22u) ? static_cast<uint32_t>(count) : fallback;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.h b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.h
+index 081ac355..353b8fc6 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.h
++++ b/src/graphics/host_gpu/renderer/pipeline/textureBindingMemo.h
+@@ -186,13 +186,13 @@ public:
+ 
+ private:
+ 	struct Entry;
+-	// KYTY_TEXTURE_MEMO_SLOTS (startup, default 4096, 64..4M): the number of direct-mapped entries
++	// KYTY_TEXTURE_MEMO_SLOTS (startup, default 32768, 64..4M): the number of direct-mapped entries
+ 	// (~1 KiB each; the size is logged once). A level binding more distinct textures per frame
+-	// than that evicts entries every frame (Sky Garden: most texture sets KYTY_XFRAME_REUSE kept
+-	// had lost their entries). 32768 (31 MiB): start draws' texture resolution 1.04 -> 0.85 us
+-	// (Sky Garden) and 1.22 -> 0.99 us (pirate island) with KYTY_CP_COMMIT_STATS; separate
+-	// launches without counters were +5.7% fps (Sky Garden, ABBA) but mixed elsewhere (launch
+-	// noise of 5-10% on the pirate island), so the default stays.
++	// than that evicts entries every frame (Sky Garden with 4096, the old default: most texture
++	// sets KYTY_XFRAME_REUSE kept had lost their entries). 32768 (31 MiB) against 4096: start
++	// draws' texture resolution 1.04 -> 0.85 us (Sky Garden) and 1.22 -> 0.99 us (pirate island)
++	// with KYTY_CP_COMMIT_STATS. Linux, Pro mode, uncapped: Sky Garden 72.3 -> 73.6 fps (5 runs
++	// each), Creamy Canyon 92.1 -> 93.1 (2 runs each); 131072 entries were no better (73.2).
+ 	[[nodiscard]] static uint32_t SlotCount();
+ 	[[nodiscard]] static uint32_t SlotIndex(uint64_t hash);
+ 	static constexpr uint32_t KeyWords = 8;
+-- 
+2.0
+

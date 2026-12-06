@@ -43,9 +43,11 @@ OP_TYPE_STRUCT = 30
 OP_TYPE_POINTER = 32
 OP_VARIABLE = 59
 OP_DECORATE = 71
+OP_MEMBER_DECORATE = 72
 
 DEC_BINDING = 33
 DEC_DESCRIPTOR_SET = 34
+DEC_NON_WRITABLE = 24
 
 STORAGE_UNIFORM_CONSTANT = 0
 STORAGE_UNIFORM = 2
@@ -194,6 +196,9 @@ def reflect(blob: bytes) -> dict[str, list[tuple[int, str]]]:
     pointers: dict[int, tuple[int, int]] = {}
     variables: dict[int, tuple[int, int]] = {}
     types: dict[int, tuple[int, ...]] = {}
+    # Struct types with a NonWritable member: DXC's StructuredBuffer / ByteAddressBuffer (SRVs) are
+    # storage buffers whose members it decorates NonWritable; their RW counterparts are not.
+    read_only_structs: set[int] = set()
 
     index = 5
     while index < len(words):
@@ -211,6 +216,8 @@ def reflect(blob: bytes) -> dict[str, list[tuple[int, str]]]:
                 bindings[operands[0]] = operands[2]
             elif operands[1] == DEC_DESCRIPTOR_SET:
                 sets[operands[0]] = operands[2]
+        elif opcode == OP_MEMBER_DECORATE and len(operands) >= 3 and operands[2] == DEC_NON_WRITABLE:
+            read_only_structs.add(operands[0])
         elif opcode == OP_TYPE_POINTER and len(operands) >= 3:
             pointers[operands[0]] = (operands[1], operands[2])
         elif opcode == OP_VARIABLE and len(operands) >= 3:
@@ -223,12 +230,15 @@ def reflect(blob: bytes) -> dict[str, list[tuple[int, str]]]:
 
     groups: dict[str, list[tuple[int, str]]] = {key: [] for key, _ in ORDERING}
 
-    def unwrap(type_id: int) -> tuple[int, ...]:
+    def base(type_id: int) -> int:
         seen = 0
         while type_id in types and types[type_id][0] in (OP_TYPE_ARRAY, OP_TYPE_RUNTIME_ARRAY) and seen < 8:
             type_id = types[type_id][1]
             seen += 1
-        return types.get(type_id, (0,))
+        return type_id
+
+    def unwrap(type_id: int) -> tuple[int, ...]:
+        return types.get(base(type_id), (0,))
 
     for var_id, (pointer_type, storage) in variables.items():
         pointee = pointers.get(pointer_type, (storage, 0))[1]
@@ -254,7 +264,11 @@ def reflect(blob: bytes) -> dict[str, list[tuple[int, str]]]:
             else:
                 groups["srv_buffer"].append((binding, name))
         elif storage == STORAGE_STORAGE_BUFFER:
-            groups["uav_buffer"].append((binding, name))
+            # A read-only StructuredBuffer is an SRV: the FFX backends bind buffers by name from
+            # separate SRV and UAV tables, and r_counters filed as a UAV was never bound, so frame
+            # interpolation read 0 frames since its last reset and output the rendered frame.
+            read_only = base(pointee) in read_only_structs
+            groups["srv_buffer" if read_only else "uav_buffer"].append((binding, name))
 
     return {key: sorted(value) for key, value in groups.items()}
 

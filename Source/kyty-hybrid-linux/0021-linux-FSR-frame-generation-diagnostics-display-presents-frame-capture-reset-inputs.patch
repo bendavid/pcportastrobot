@@ -1,0 +1,459 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Wed, 2 Dec 2026 01:00:00 +0100
+Subject: [PATCH] linux: FSR frame generation diagnostics: display presents,
+ frame capture, reset inputs
+
+The "FSR FG 10s" line counted interpolation dispatches as generated
+frames, which says nothing about what reaches the display. It now also
+reports:
+- presents to the display: FSR's own count of images it handed to the
+  real swapchain (pOutGetLastPresentCountFFXAPI), per game present;
+- reset inputs: dispatches with the swapchain's reset flag, a frame ID
+  other than the last configured one, or not the previous one plus 1
+  (any of them makes FSR show the rendered frame again).
+
+New diagnostic switches:
+- ASTROHYBRID_FSRFG_CAPTURE=<n> (1..32; _AFTER seconds, default 45; _DIR,
+  default /tmp/fsrfg-capture): the FG swapchain's present callback does
+  FSR's no-UI copy itself and copies the next n consecutive images handed
+  to the display to host memory (from the copy's source image: the
+  swapchain images are not transfer sources). Written as raw texels plus
+  capture.txt (frame ID, generated or rendered, size, format, HDR).
+- ASTROHYBRID_FSRFG_CHECKS=1: FSR's debug checking and verbose
+  messages without the debug view.
+- ASTROHYBRID_FSRFG_DEBUG_FLAGS=<bits>: FFX_FRAMEGENERATION_FLAG_* added
+  to every configuration (1 tear lines, 2 reset indicators).
+
+The capture showed every generated frame byte-identical to the rendered
+frame after it, with no reset input set and FSR's reset indicator
+absent. The cause was in the locally built FSR 3.1 shader tables (fixed
+in pcportastrobot's Tools/fsr3/build-shaders.py). Since that fix, the
+generated frames sit halfway between their neighbours (fitted position
+0.43-0.54), headless and windowed with HDR.
+---
+ src/graphics/host_gpu/renderer/fsr.cpp | 318 ++++++++++++++++++++++++-
+ 1 file changed, 314 insertions(+), 4 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/fsr.cpp b/src/graphics/host_gpu/renderer/fsr.cpp
+index 4b86ba1f..e0ba4e15 100644
+--- a/src/graphics/host_gpu/renderer/fsr.cpp
++++ b/src/graphics/host_gpu/renderer/fsr.cpp
+@@ -10,6 +10,8 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <filesystem>
++#include <fmt/format.h>
+ #include <mutex>
+ #include <string>
+ #include <type_traits>
+@@ -202,6 +204,7 @@ struct State {
+ 	float             jitter_sign    = 1.0f;
+ 	bool              async          = true;
+ 	bool              debug          = false;
++	bool              checks         = false; // FSR's debug checking and verbose messages
+ 	std::atomic<bool> frame_gen_active {false};
+ 
+ 	// Swapchain and frame generation contexts (context_mutex).
+@@ -275,6 +278,14 @@ struct State {
+ 	// Statistics (present thread, except the atomics).
+ 	std::atomic<uint64_t>                                  tags {0};
+ 	uint64_t                                               presents = 0, generated = 0;
++	// Frame-generation dispatches whose inputs make FSR reset (it then shows the rendered frame again):
++	// the swapchain's reset flag, a frame ID other than the last configured one, or not the last
++	// generated one plus 1.
++	uint64_t                                               fg_reset_flag = 0, fg_not_configured = 0, fg_not_next = 0;
++	// The FG swapchain's presents to the real swapchain (pOutGetLastPresentCountFFXAPI: interpolated and
++	// real frames handed to vkQueuePresentKHR) at the last summary, and the swapchain they count for.
++	uint64_t                                               display_presents_base      = 0;
++	VkSwapchainKHR                                         display_presents_swapchain = VK_NULL_HANDLE;
+ 	std::array<uint64_t, static_cast<size_t>(Skip::Count)> skips {};
+ 	std::atomic<double>                                    shown_ratio {1.0};
+ 	int64_t                                                print_ns = 0;
+@@ -600,12 +611,14 @@ bool LoadFfx() {
+ 	}
+ 	s.async       = !EnvIs("ASTROHYBRID_FSRFG_ASYNC", "0");
+ 	s.debug       = EnvIs("ASTROHYBRID_FSRFG_DEBUG", "1");
++	// ASTROHYBRID_FSRFG_CHECKS=1 (diagnostic): FSR's debug checking and verbose messages, without the debug view.
++	s.checks      = s.debug || EnvIs("ASTROHYBRID_FSRFG_CHECKS", "1");
+ 	s.hud_enabled = !EnvIs("ASTROHYBRID_FSRFG_HUD", "0");
+ 	ffxConfigureDescGlobalDebug debug {};
+ 	debug.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG;
+ 	debug.effectId    = FFX_API_EFFECT_ID_FRAMEGENERATION;
+ 	debug.fpMessage   = &Message;
+-	debug.debugLevel  = s.debug ? FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE : FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_WARNINGS;
++	debug.debugLevel  = s.checks ? FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE : FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_WARNINGS;
+ 	const auto debug_result = s.configure(nullptr, &debug.header);
+ 	if (s.debug) {
+ 		std::printf("FSR FG: runtime messages configured (%u)\n", static_cast<unsigned>(debug_result));
+@@ -1052,7 +1065,7 @@ void EnsureFrameGenContext(uint32_t render_width, uint32_t render_height) {
+ 		                         FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION |
+ 		                         (s.depth_inverted ? FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED : 0u) |
+ 		                         (s.display_hdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0u) |
+-		                         (s.debug ? FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING : 0u);
++		                         (s.checks ? FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING : 0u);
+ 		s.frame_gen_desc.displaySize      = {s.display.width, s.display.height};
+ 		s.frame_gen_desc.maxRenderSize    = {max_width, max_height};
+ 		s.frame_gen_desc.backBufferFormat = ffxApiGetSurfaceFormatVK(s.display_format);
+@@ -1149,6 +1162,9 @@ ffxReturnCode_t FrameGenerationCallback(ffxDispatchDescFrameGeneration* params,
+ 		}
+ 	}
+ 	if (skip == Skip::Count) {
++		s.fg_reset_flag += params->reset ? 1 : 0;
++		s.fg_not_configured += params->frameID != s.configured_frame ? 1 : 0;
++		s.fg_not_next += s.generated_frame != 0 && params->frameID != s.generated_frame + 1 ? 1 : 0;
+ 		ffxDispatchDescFrameGenerationPrepareV2 prepare {};
+ 		std::memcpy(prepare.cameraPosition, frame.camera_position, sizeof(prepare.cameraPosition));
+ 		std::memcpy(prepare.cameraUp, frame.camera_up, sizeof(prepare.cameraUp));
+@@ -1212,17 +1228,294 @@ void VideoMemory(uint64_t& used, uint64_t& budget) {
+ 	}
+ }
+ 
++// ---- Presented-image capture (diagnostic). ----
++// ASTROHYBRID_FSRFG_CAPTURE=<n> (1..32; default off): the FG swapchain's present callback is this
++// hook's. It does what FSR's default does without a UI layer (this hook registers none): a copy of
++// the frame (rendered or generated) into the swapchain image about to be presented. Once
++// ASTROHYBRID_FSRFG_CAPTURE_AFTER seconds (default 45) have passed since the first present through
++// it, the next n images handed to the display are also copied to host memory, from the image the
++// copy reads in the same command buffer (the swapchain images cannot be a copy source). Two seconds
++// after the last one, they are written to ASTROHYBRID_FSRFG_CAPTURE_DIR (default
++// /tmp/fsrfg-capture): frame-<i>-<rendered|generated>.raw (texels of the swapchain format, rows
++// without padding) and capture.txt (one line per image: index, frame id, generated, width, height,
++// VkFormat, HDR, when its copy was recorded in ns).
++struct CapturedImage {
++	VkBuffer       buffer    = VK_NULL_HANDLE;
++	VkDeviceMemory memory    = VK_NULL_HANDLE;
++	void*          mapped    = nullptr;
++	uint32_t       width     = 0;
++	uint32_t       height    = 0;
++	VkFormat       format    = VK_FORMAT_UNDEFINED;
++	bool           hdr       = false;
++	bool           generated = false;
++	uint64_t       frame_id  = 0;
++	int64_t        recorded  = 0;
++};
++
++struct CaptureState {
++	std::mutex                 mutex;
++	int64_t                    first_ns = 0;
++	int64_t                    last_ns  = 0;
++	uint32_t                   taken    = 0;
++	bool                       done     = false;
++	std::vector<CapturedImage> images;
++};
++
++CaptureState& Captures() {
++	static CaptureState state;
++	return state;
++}
++
++uint32_t CaptureCount() {
++	static const uint32_t count = [] {
++		const char* value = std::getenv("ASTROHYBRID_FSRFG_CAPTURE");
++		return value == nullptr ? 0u : static_cast<uint32_t>(std::min<unsigned long>(std::strtoul(value, nullptr, 10), 32ul));
++	}();
++	return count;
++}
++
++VkImageLayout CaptureLayout(uint32_t state) {
++	switch (state) {
++		case FFX_API_RESOURCE_STATE_COMPUTE_READ:
++		case FFX_API_RESOURCE_STATE_PIXEL_READ:
++		case FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ: return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++		case FFX_API_RESOURCE_STATE_COPY_SRC: return VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++		case FFX_API_RESOURCE_STATE_COPY_DEST: return VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++		case FFX_API_RESOURCE_STATE_PRESENT: return VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++		case FFX_API_RESOURCE_STATE_RENDER_TARGET: return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
++		default: return VK_IMAGE_LAYOUT_GENERAL; // common, generic read, unordered access
++	}
++}
++
++uint32_t CaptureTexelBytes(VkFormat format) {
++	switch (format) {
++		case VK_FORMAT_R8G8B8A8_UNORM:
++		case VK_FORMAT_R8G8B8A8_SRGB:
++		case VK_FORMAT_B8G8R8A8_UNORM:
++		case VK_FORMAT_B8G8R8A8_SRGB:
++		case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
++		case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return 4;
++		case VK_FORMAT_R16G16B16A16_SFLOAT: return 8;
++		default: return 0;
++	}
++}
++
++// A host-visible, coherent buffer of `size` bytes, mapped.
++bool CreateCaptureBuffer(uint64_t size, CapturedImage& image) {
++	auto&              s = Get();
++	auto&              d = VULKAN_HPP_DEFAULT_DISPATCHER;
++	VkBufferCreateInfo info {};
++	info.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
++	info.size        = size;
++	info.usage       = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++	if (d.vkCreateBuffer(s.device.device, &info, nullptr, &image.buffer) != VK_SUCCESS) {
++		return false;
++	}
++	VkMemoryRequirements requirements {};
++	d.vkGetBufferMemoryRequirements(s.device.device, image.buffer, &requirements);
++	VkPhysicalDeviceMemoryProperties properties {};
++	d.vkGetPhysicalDeviceMemoryProperties(s.device.physical_device, &properties);
++	constexpr VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++	for (uint32_t i = 0; i < properties.memoryTypeCount && image.memory == VK_NULL_HANDLE; i++) {
++		if ((requirements.memoryTypeBits & (1u << i)) != 0 && (properties.memoryTypes[i].propertyFlags & wanted) == wanted) {
++			VkMemoryAllocateInfo allocate {};
++			allocate.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
++			allocate.allocationSize  = requirements.size;
++			allocate.memoryTypeIndex = i;
++			if (d.vkAllocateMemory(s.device.device, &allocate, nullptr, &image.memory) != VK_SUCCESS) {
++				image.memory = VK_NULL_HANDLE;
++			}
++		}
++	}
++	if (image.memory == VK_NULL_HANDLE || d.vkBindBufferMemory(s.device.device, image.buffer, image.memory, 0) != VK_SUCCESS ||
++	    d.vkMapMemory(s.device.device, image.memory, 0, VK_WHOLE_SIZE, 0, &image.mapped) != VK_SUCCESS) {
++		return false;
++	}
++	return true;
++}
++
++void ImageTransition(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags dst_access,
++                     VkPipelineStageFlags dst_stages) {
++	VkImageMemoryBarrier barrier {};
++	barrier.sType               = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++	barrier.srcAccessMask       = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++	barrier.dstAccessMask       = dst_access;
++	barrier.oldLayout           = from;
++	barrier.newLayout           = to;
++	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	barrier.image               = image;
++	barrier.subresourceRange    = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++	VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dst_stages, 0, 0, nullptr, 0,
++	                                                   nullptr, 1, &barrier);
++}
++
++// The FG swapchain's present callback with ASTROHYBRID_FSRFG_CAPTURE (FSR presenter thread).
++ffxReturnCode_t CapturePresentCallback(ffxCallbackDescFrameGenerationPresent* params, void*) {
++	auto&          d      = VULKAN_HPP_DEFAULT_DISPATCHER;
++	const auto     cmd    = static_cast<VkCommandBuffer>(params->commandList);
++	const auto     source = reinterpret_cast<VkImage>(params->currentBackBuffer.resource);
++	const auto     target = reinterpret_cast<VkImage>(params->outputSwapChainBuffer.resource);
++	const uint32_t width  = params->currentBackBuffer.description.width;
++	const uint32_t height = params->currentBackBuffer.description.height;
++	if (cmd == VK_NULL_HANDLE || source == VK_NULL_HANDLE || target == VK_NULL_HANDLE ||
++	    width != params->outputSwapChainBuffer.description.width || height != params->outputSwapChainBuffer.description.height) {
++		return FFX_API_RETURN_ERROR_PARAMETER;
++	}
++	const auto source_layout = CaptureLayout(params->currentBackBuffer.state);
++	const auto target_layout = CaptureLayout(params->outputSwapChainBuffer.state);
++	ImageTransition(cmd, source, source_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
++	                VK_PIPELINE_STAGE_TRANSFER_BIT);
++	ImageTransition(cmd, target, target_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
++	                VK_PIPELINE_STAGE_TRANSFER_BIT);
++	VkImageCopy copy {};
++	copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++	copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++	copy.extent         = {width, height, 1};
++	d.vkCmdCopyImage(cmd, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
++
++	auto& c   = Captures();
++	auto& s   = Get();
++	const auto now = NowNs();
++	{
++		std::scoped_lock lock(c.mutex);
++		if (c.first_ns == 0) {
++			c.first_ns = now;
++		}
++		static const double after_s = [] {
++			const char* value = std::getenv("ASTROHYBRID_FSRFG_CAPTURE_AFTER");
++			return value != nullptr ? std::strtod(value, nullptr) : 45.0;
++		}();
++		const auto format = s.display_format;
++		const auto bytes  = CaptureTexelBytes(format);
++		if (!c.done && c.taken < CaptureCount() && static_cast<double>(now - c.first_ns) >= after_s * 1e9) {
++			if (bytes == 0) {
++				std::printf("FSR FG capture: swapchain format %d is not supported\n", static_cast<int>(format));
++				std::fflush(stdout);
++				c.done = true;
++			} else {
++				CapturedImage image {};
++				if (!CreateCaptureBuffer(static_cast<uint64_t>(width) * height * bytes, image)) {
++					std::printf("FSR FG capture: no host-visible buffer for %ux%u\n", width, height);
++					std::fflush(stdout);
++					c.done = true;
++				} else {
++					VkBufferImageCopy region {};
++					region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++					region.imageExtent      = {width, height, 1};
++					d.vkCmdCopyImageToBuffer(cmd, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.buffer, 1, &region);
++					VkBufferMemoryBarrier host {};
++					host.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
++					host.srcAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
++					host.dstAccessMask       = VK_ACCESS_HOST_READ_BIT;
++					host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++					host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++					host.buffer              = image.buffer;
++					host.size                = VK_WHOLE_SIZE;
++					d.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1,
++					                       &host, 0, nullptr);
++					image.width     = width;
++					image.height    = height;
++					image.format    = format;
++					image.hdr       = s.display_hdr;
++					image.generated = params->isGeneratedFrame;
++					image.frame_id  = params->frameID;
++					image.recorded  = now;
++					c.images.push_back(image);
++					c.taken++;
++					c.last_ns = now;
++				}
++			}
++		}
++	}
++	ImageTransition(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, target_layout, VK_ACCESS_MEMORY_READ_BIT,
++	                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
++	ImageTransition(cmd, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, source_layout, VK_ACCESS_MEMORY_READ_BIT,
++	                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
++	return FFX_API_RETURN_OK;
++}
++
++// Writes the captured images two seconds after the last copy was recorded (their command buffers
++// have long completed by then) and frees them. Game present path.
++void CaptureFlush() {
++	auto& c = Captures();
++	std::scoped_lock lock(c.mutex);
++	if (c.done || c.taken == 0 || (c.taken < CaptureCount() && NowNs() - c.last_ns < 10'000'000'000LL) ||
++	    NowNs() - c.last_ns < 2'000'000'000LL) {
++		return;
++	}
++	c.done            = true;
++	const char*  dir  = std::getenv("ASTROHYBRID_FSRFG_CAPTURE_DIR");
++	const std::filesystem::path path = dir != nullptr && dir[0] != '\0' ? dir : "/tmp/fsrfg-capture";
++	std::error_code error;
++	std::filesystem::create_directories(path, error);
++	std::string table;
++	auto&       s = Get();
++	auto&       d = VULKAN_HPP_DEFAULT_DISPATCHER;
++	for (size_t i = 0; i < c.images.size(); i++) {
++		auto&      image = c.images[i];
++		const auto name  = path / fmt::format("frame-{:02}-{}.raw", i, image.generated ? "generated" : "rendered");
++		if (FILE* file = std::fopen(name.c_str(), "wb"); file != nullptr) {
++			std::fwrite(image.mapped, 1, static_cast<size_t>(image.width) * image.height * CaptureTexelBytes(image.format), file);
++			std::fclose(file);
++		}
++		table += fmt::format("{} {} {} {} {} {} {} {}\n", i, image.frame_id, image.generated ? 1 : 0, image.width,
++		                     image.height, static_cast<int>(image.format), image.hdr ? 1 : 0, image.recorded);
++		d.vkUnmapMemory(s.device.device, image.memory);
++		d.vkDestroyBuffer(s.device.device, image.buffer, nullptr);
++		d.vkFreeMemory(s.device.device, image.memory, nullptr);
++	}
++	if (FILE* file = std::fopen((path / "capture.txt").c_str(), "w"); file != nullptr) {
++		std::fputs(table.c_str(), file);
++		std::fclose(file);
++	}
++	std::printf("FSR FG capture: %zu consecutive images handed to the display written to %s\n", c.images.size(),
++	            path.c_str());
++	std::fflush(stdout);
++	c.images.clear();
++}
++
++// Presents the FG swapchain made to the real swapchain since the last call (false: unknown, e.g. the
++// first call for a new swapchain). context_mutex held.
++bool DisplayPresentsSinceLast(uint64_t& count) {
++	auto& s = Get();
++	count   = 0;
++	if (s.functions.pOutGetLastPresentCountFFXAPI == nullptr || s.swapchain == VK_NULL_HANDLE) {
++		s.display_presents_swapchain = VK_NULL_HANDLE;
++		return false;
++	}
++	const uint64_t total = s.functions.pOutGetLastPresentCountFFXAPI(s.swapchain);
++	const bool     known = s.display_presents_swapchain == s.swapchain && total >= s.display_presents_base;
++	if (known) {
++		count = total - s.display_presents_base;
++	}
++	s.display_presents_swapchain = s.swapchain;
++	s.display_presents_base      = total;
++	return known;
++}
++
+ void Summary() {
+ 	auto&      s   = Get();
+ 	const auto now = NowNs();
+ 	if (s.print_ns == 0) {
+ 		s.print_ns = now;
++		uint64_t ignored = 0;
++		(void)DisplayPresentsSinceLast(ignored);
+ 		return;
+ 	}
+ 	if (now - s.print_ns < 10'000'000'000LL) {
+ 		return;
+ 	}
+ 	s.print_ns = now;
++	uint64_t   display_presents = 0;
++	const bool display_known    = DisplayPresentsSinceLast(display_presents);
++	char       display_text[96] = " unknown";
++	if (display_known) {
++		std::snprintf(display_text, sizeof(display_text), " %llu (%.2f per game present)",
++		              static_cast<unsigned long long>(display_presents),
++		              s.presents == 0 ? 0.0 : static_cast<double>(display_presents) / static_cast<double>(s.presents));
++	}
+ 	std::string text;
+ 	for (size_t i = 0; i < s.skips.size(); i++) {
+ 		if (s.skips[i] != 0) {
+@@ -1236,12 +1529,14 @@ void Summary() {
+ 	}
+ 	uint64_t video_used = 0, video_budget = 0;
+ 	VideoMemory(video_used, video_budget);
+-	std::printf("FSR FG 10s: %llu game presents, %llu generated (%.2f shown per game frame) | not generated:%s | "
++	std::printf("FSR FG 10s: %llu game presents, %llu generated (%.2f shown per game frame) | presents to the display:%s | "
++            "reset inputs: flag %llu, not the configured frame %llu, not the next frame %llu | not generated:%s | "
+ 	            "inputs %llu, %ux%u, jitter %.3f %.3f px, frame %.1f ms, camera near %.3f far %.1f vfov %.1f deg | "
+ 	            "HUD-less: %llu copies, %llu used, %llu unavailable | FSR descriptor sets %u | video memory %llu of %llu MiB\n",
+ 	            static_cast<unsigned long long>(s.presents), static_cast<unsigned long long>(s.generated),
+ 	            s.presents == 0 ? 1.0 : 1.0 + static_cast<double>(s.generated) / static_cast<double>(s.presents),
+-	            text.empty() ? " none" : text.c_str(),
++	            display_text, static_cast<unsigned long long>(s.fg_reset_flag), static_cast<unsigned long long>(s.fg_not_configured),
++	            static_cast<unsigned long long>(s.fg_not_next), text.empty() ? " none" : text.c_str(),
+ 	            static_cast<unsigned long long>(s.tags.exchange(0, std::memory_order_relaxed)), last.width, last.height,
+ 	            static_cast<double>(last.jitter[0]), static_cast<double>(last.jitter[1]),
+ 	            static_cast<double>(last.frame_ms), static_cast<double>(last.camera_near),
+@@ -1253,6 +1548,7 @@ void Summary() {
+ 	std::fflush(stdout);
+ 	s.hud_used = 0;
+ 	s.presents = s.generated = 0;
++	s.fg_reset_flag = s.fg_not_configured = s.fg_not_next = 0;
+ 	s.skips                  = {};
+ }
+ 
+@@ -1423,6 +1719,17 @@ void PresentStart(uint64_t frame) {
+ 	config.flags = s.debug ? FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW | FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_TEAR_LINES
+ 	                       : 0u;
+ 	config.onlyPresentGenerated = false;
++	// ASTROHYBRID_FSRFG_DEBUG_FLAGS=<n> (diagnostic): FFX_FRAMEGENERATION_FLAG_* bits added to every
++	// configuration (1 tear lines, 2 reset indicators, 16 pacing lines).
++	static const uint32_t debug_flags = [] {
++		const char* value = std::getenv("ASTROHYBRID_FSRFG_DEBUG_FLAGS");
++		return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 0)) : 0u;
++	}();
++	config.flags |= debug_flags;
++	if (CaptureCount() != 0) {
++		config.presentCallback            = &CapturePresentCallback;
++		config.presentCallbackUserContext = nullptr;
++	}
+ 	config.generationRect       = {0, 0, static_cast<int32_t>(s.display.width), static_cast<int32_t>(s.display.height)};
+ 	config.frameID              = frame;
+ 	// The presented frame without its HUD (fsr.h), when one was taken for it at this size.
+@@ -1460,6 +1767,9 @@ void PresentEnd(uint64_t) {
+ 	const double old   = s.shown_ratio.load(std::memory_order_relaxed);
+ 	s.shown_ratio.store(old + (shown - old) * 0.1, std::memory_order_relaxed);
+ 	Summary();
++	if (CaptureCount() != 0) {
++		CaptureFlush();
++	}
+ }
+ 
+ double ShownPerGameFrame() {
+-- 
+2.0
+

@@ -19,11 +19,12 @@ class RuntimeVariantTests(unittest.TestCase):
             # Artificial signatures; the test does not require a game dump.
             with patch.multiple(game, BASE_PATCHES=[], LIGHTING=[("lighting", "4141", "4242")],
                                 ULTRAWIDE=("wide", "4343", "4444"),
-                                SOFT_ASSERT=("assert", "4545", "4646")):
+                                soft_assert=lambda b: game.apply_all(b, "assert", b"EE", b"FF")):
                 base.write_bytes(b"AA-CC-EE")
                 game.main(["--run", str(root), "--game", str(root)])
                 expected = {
                     "AstroBot": b"AA-CC-EE",
+                    "AstroBot-SoftAssert": b"AA-CC-FF",
                     "AstroBot-NonRT": b"BB-CC-EE",
                     "AstroBot-Ultrawide": b"AA-DD-EE",
                     "AstroBot-NonRT-Ultrawide": b"BB-DD-EE",

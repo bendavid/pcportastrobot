@@ -21,11 +21,13 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import re
 import struct
 import sys
 from pathlib import Path
+from typing import Iterator, NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -126,16 +128,212 @@ SOFT_ASSERT_SHAPE = re.compile(
 SOFT_ASSERT_MESSAGE = b"There are too many objects/batches in this scene."
 
 
-def elf_loads(buffer: bytes | bytearray) -> list[tuple[int, int, int]]:
-    """(file offset, virtual address, file size) of each PT_LOAD segment of an ELF64."""
+class Segment(NamedTuple):
+    header: int
+    kind: int
+    flags: int
+    offset: int
+    va: int
+    size: int
+    memsz: int
+
+    @property
+    def end(self) -> int:
+        return self.offset + self.size
+
+    def find_all(self, buffer: bytearray, pattern: bytes) -> Iterator[int]:
+        pos = buffer.find(pattern, self.offset, self.end)
+        while pos >= 0:
+            yield pos
+            pos = buffer.find(pattern, pos + 1, self.end)
+
+
+def elf_segments(buffer: bytes | bytearray) -> list[Segment]:
+    """Program headers of a little-endian x86-64 ELF."""
+    if len(buffer) < 64 or buffer[:6] != b"\x7fELF\x02\x01" or buffer[18:20] != b"\x3e\x00":
+        return []
     phoff, = struct.unpack_from("<Q", buffer, 0x20)
     phentsize, phnum = struct.unpack_from("<HH", buffer, 0x36)
-    loads = []
+    if phentsize < 56 or phoff + phentsize * phnum > len(buffer):
+        return []
+    segments = []
     for i in range(phnum):
-        p_type, _, p_offset, p_vaddr, _, p_filesz = struct.unpack_from("<IIQQQQ", buffer, phoff + i * phentsize)
-        if p_type == 1:
-            loads.append((p_offset, p_vaddr, p_filesz))
-    return loads
+        header = phoff + i * phentsize
+        kind, flags, offset, va, _, size, memsz = struct.unpack_from("<IIQQQQQ", buffer, header)
+        if offset + size > len(buffer):
+            return []
+        segments.append(Segment(header, kind, flags, offset, va, size, memsz))
+    return segments
+
+
+def elf_loads(buffer: bytes | bytearray) -> list[tuple[int, int, int]]:
+    """(file offset, virtual address, file size) of each PT_LOAD segment of an ELF64."""
+    return [(s.offset, s.va, s.size) for s in elf_segments(buffer) if s.kind == 1]
+
+
+# Both destination-linked LocoRoco boards use ForceY as a one-update impulse.
+# Only change its multiplier, leaving the ballistic solve (including the minimum
+# speed fallback), subsequent gravity and collision updates on the game clock.
+BOARD_FORCE = bytes.fromhex("488b4008 c5fa1088a0060000 498b07")
+BOARD_DT = bytes.fromhex("c5f2598884000000")  # vmulss xmm1, xmm1, [rax+0x84]
+BOARD_SOLVE = bytes.fromhex("c5f259e1 c4e269b9e3 c5f82eec 7625 c5ca590d")
+# Two paths share the destination lookup and solve. One writes velocity
+# into the state object, the other through an output pointer.
+BOARD_STORE_OFFSET = 0x9f  # from the multiplier
+BOARD_STORES = (bytes.fromhex("c5f8114360"), bytes.fromhex("c4c178110424"))
+
+
+def jumpboard(buffer: bytearray) -> str:
+    sites = []
+    tick_literals = []
+    for s in elf_segments(buffer):
+        if s.kind != 1:
+            continue
+        if s.flags == 4:  # read-only constants
+            for pos in s.find_all(buffer, struct.pack("<f", 1 / 60)):
+                va = s.va + pos - s.offset
+                if va % 4 == 0:
+                    tick_literals.append(va)
+        elif s.flags == 5:  # read/execute
+            for start in s.find_all(buffer, BOARD_FORCE):
+                pos = start + len(BOARD_FORCE)
+                if buffer.startswith(BOARD_SOLVE, pos + len(BOARD_DT), s.end):
+                    sites.append((s, pos))
+    if len(sites) != len(BOARD_STORES) or len(tick_literals) != 1:
+        return "skipped"
+    edits = []
+    for (s, pos), store in zip(sites, BOARD_STORES):
+        va = s.va + pos - s.offset
+        disp = tick_literals[0] - (va + len(BOARD_DT))
+        if not -(1 << 31) <= disp < (1 << 31) or not buffer.startswith(store, pos + BOARD_STORE_OFFSET, s.end):
+            return "skipped"
+        fixed = bytes.fromhex("c5f2590d") + struct.pack("<i", disp)  # vmulss xmm1, xmm1, [rip+disp]
+        if buffer.startswith(BOARD_DT, pos):
+            edits.append((pos, fixed))
+        elif not buffer.startswith(fixed, pos):
+            return "skipped"
+    if not edits:
+        return "already applied"
+    for pos, fixed in edits:
+        buffer[pos:pos + len(BOARD_DT)] = fixed
+    return "applied"
+
+
+# ApCloth and ApSoftBody both load N into eax, skip nonpositive N, divide
+# dt by float(N) and loop while ++index < N. Neither uses index for anything
+# else. Set the divisor to M and start at N-M to run M iterations without
+# changing the object's configuration or discarding time.
+class SubstepLoop(NamedTuple):
+    start: bytes         # mov, test, jle to the end of this loop
+    load: bytes          # original xmm1 = dt, xmm0 = float(N)
+    counter: int         # offset of the zeroing xor
+    clear: bytes
+    set_index: bytes     # convert M to int, negate and add eax
+    relative: tuple[int, ...]
+    digest: str
+
+    @property
+    def size(self) -> int:
+        return len(self.start) + struct.unpack_from("<i", self.start, -4)[0]
+
+    def matches(self, loop: bytearray) -> bool:
+        # Check the full loop including uses of the counter, allowing for the
+        # two edits (verified separately) and relocated constants and calls.
+        load = len(self.start)
+        loop[load:load + len(self.load)] = self.load
+        loop[self.counter:self.counter + len(self.clear)] = self.clear
+        for offset in self.relative:
+            loop[offset:offset + 4] = bytes(4)
+        return hashlib.sha256(loop).hexdigest() == self.digest
+
+    def helper(self) -> bytes:
+        # M = ceil(N * clamp(60 * dt, 1, 3)). xmm2 is dead at both sites.
+        # The three constants immediately follow the return instruction.
+        tail = bytes.fromhex(
+            "c5fa59c2"      # vmulss xmm0, xmm0, xmm2
+            "c4e3790ac00a"  # vroundss xmm0, xmm0, xmm0, ceil | suppress precision exception
+        ) + self.set_index + b"\xc3"
+        return (self.load
+                + bytes.fromhex("c5f25915") + struct.pack("<i", len(tail) + 16)  # vmulss xmm2, xmm1, [60]
+                + bytes.fromhex("c5ea5f15") + struct.pack("<i", len(tail) + 12)  # vmaxss xmm2, xmm2, [1]
+                + bytes.fromhex("c5ea5d15") + struct.pack("<i", len(tail) + 8)   # vminss xmm2, xmm2, [3]
+                + tail + struct.pack("<fff", 60, 1, 3))
+
+
+CLOTH = SubstepLoop(
+    start=bytes.fromhex("8b03 85c0 0f8e8b050000"),  # N at [rbx]
+    load=bytes.fromhex("c5f8288d40f8ffff c5922ac0"),
+    counter=78, clear=bytes.fromhex("31f6"),  # esi
+    set_index=bytes.fromhex("c5fa2cf0 f7de 01c6"),
+    relative=(0x1b, 0x24, 0x2d, 0x36, 0x3e, 0x9e, 0x12d, 0x14a, 0x189, 0x309, 0x543),
+    digest="29ff430a4adf1dce6a605bdcbd87bdd635e53dc1acaf67faef8b3aa7e7167c77",
+)
+SOFT_BODY = SubstepLoop(
+    start=bytes.fromhex("8b4324 85c0 0f8e35090000"),  # N at [rbx+0x24]
+    load=bytes.fromhex("c5f8288d80fdffff c4413057c9 c5b22ac0"),
+    counter=46, clear=bytes.fromhex("4531f6"),  # r14d
+    set_index=bytes.fromhex("c57a2cf0 41f7de 4101c6"),
+    relative=(0x21, 0x2a, 0x3a, 0x7f, 0x2a7, 0x2e1, 0x31c, 0x335, 0x355, 0x507, 0x514,
+              0x531, 0x53d, 0x545, 0x55a, 0x6bf, 0x8e0),
+    digest="20bcb3c79df2207a0c2ebc1a05f56072332ff6fe2596722e7ac9d9ffe9c6bf23",
+)
+
+NOPS = {2: b"\x66\x90", 3: bytes.fromhex("0f1f00"), 7: bytes.fromhex("0f1f8000000000"),
+        12: bytes.fromhex("660f1f440000") * 2}
+
+
+def has_code_padding(buffer: bytearray, segments: list[Segment], code: Segment, size: int) -> bool:
+    # Only extend into unused zeroes in the last already executable 4 KiB
+    # page. Never cover BSS, a different segment or either ELF header table.
+    start, va = code.end, code.va + code.size
+    if (code.memsz != code.size or start + size > len(buffer) or
+            (va - 1) // 4096 != (va + size - 1) // 4096 or any(buffer[start:start + size])):
+        return False
+    phoff, shoff = struct.unpack_from("<QQ", buffer, 0x20)
+    phsize, phnum, shsize, shnum = struct.unpack_from("<HHHH", buffer, 0x36)
+    for offset, length in ((phoff, phsize * phnum), (shoff, shsize * shnum)):
+        if offset < start + size and start < offset + length:
+            return False
+    return not any((s.offset < start + size and start < s.end) or
+                   (s.va < va + size and va < s.va + s.memsz) for s in segments)
+
+
+def adaptive_substeps(buffer: bytearray, loop: SubstepLoop) -> str:
+    segments = elf_segments(buffer)  # the previous solver may have extended the code segment
+    sites = []
+    for s in segments:
+        if s.kind != 1 or s.flags != 5:  # read/execute PT_LOAD
+            continue
+        for pos in s.find_all(buffer, loop.start):
+            end = pos + loop.size
+            if end <= s.end and loop.matches(buffer[pos:end]):
+                sites.append((s, pos))
+    if len(sites) != 1:
+        return "skipped"
+
+    code, pos = sites[0]
+    load, counter = pos + len(loop.start), pos + loop.counter
+    helper = loop.helper()
+    pad = NOPS[len(loop.load) - 5]
+    nop = NOPS[len(loop.clear)]
+    if buffer[load] == 0xe8:
+        target = load + 5 + struct.unpack_from("<i", buffer, load + 1)[0]
+        if (pos + loop.size <= target and buffer.startswith(helper, target, code.end) and
+                buffer.startswith(pad, load + 5) and buffer.startswith(nop, counter)):
+            return "already applied"
+        return "skipped"
+    if not buffer.startswith(loop.load, load) or not buffer.startswith(loop.clear, counter):
+        return "skipped"
+    disp = code.end - (load + 5)
+    if disp >= 1 << 31 or not has_code_padding(buffer, segments, code, len(helper)):
+        return "skipped"
+
+    new_size = code.size + len(helper)
+    buffer[code.end:code.end + len(helper)] = helper
+    struct.pack_into("<QQ", buffer, code.header + 32, new_size, new_size)
+    buffer[load:load + len(loop.load)] = b"\xe8" + struct.pack("<i", disp) + pad
+    buffer[counter:counter + len(loop.clear)] = nop
+    return "applied"
 
 
 def soft_assert(buffer: bytearray) -> int:
@@ -213,6 +411,15 @@ def main(argv: list[str]) -> int:
         count = apply_all(base, name, bytes.fromhex(original), bytes.fromhex(patched))
         base_changed |= count > 0
         log(f"==   {name}: {count} match(es)")
+    physics = {}
+    for key, status in (
+        ("locoRocoJumpboard", jumpboard(base)),
+        ("adaptiveCloth", adaptive_substeps(base, CLOTH)),
+        ("adaptiveSoftBody", adaptive_substeps(base, SOFT_BODY)),
+    ):
+        log(f"==   {key}: {status}")
+        physics[key] = status != "skipped"
+        base_changed |= status == "applied"
     if base_changed:
         write_atomic(base_path, base)
     # The toml patterns are the bare 6-byte JE (17 matches in 01.019.000: patching all of them breaks
@@ -235,6 +442,7 @@ def main(argv: list[str]) -> int:
         "nonTiledLighting": False,
         "ultrawide": False,
         "softAssert": False,
+        **physics,
         "variants": written,
     }
 

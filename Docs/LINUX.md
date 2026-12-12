@@ -93,6 +93,32 @@ Game/PPSA21567-app/           extracted dump (ignored)
 - `libAstroHybridHost.prx` supplies the event-queue, guest-memory and pad
   callbacks to Kyty.
 
+## Physics at variable frame rates
+
+Hybrid setup runs `Tools/linux/patch_game.py` on the relinked executable before
+it creates the runtime variants. Three patches apply to every variant, including
+the default soft-assert build. They work with or without frame generation.
+
+- In Going Loco, both paths for jumpboards with a linked destination now use
+  `ForceY / 60` for the initial vertical velocity. The final board launches at
+  about 15.83 units/s. The game still solves for horizontal velocity from the
+  actual contact point and updates gravity and collisions at the game rate.
+- ApCloth and ApSoftBody each use `ceil(N * clamp(60 * dt, 1, 3))` substeps per update, where
+  `N` is the object's configured count and `dt` is the elapsed simulation time
+  in seconds. A seven-step carpet uses 14 steps at 30 fps, 10 at 45 fps and
+  seven at 60 fps or above. The ten-step LocoRoco soft body uses 20, 14 and
+  ten respectively. Each solver advances the full interval. The cap
+  limits work to three times the configured count, so intervals above 50 ms
+  can still produce larger steps.
+
+The patches leave the game clock, frame limiter and other physics systems
+alone. Check `locoRocoJumpboard`, `adaptiveCloth` and `adaptiveSoftBody` in
+`Build/RunHybrid/features.json`. A false value means setup could not verify
+that patch for the executable. To refresh an existing hybrid installation
+without rebuilding the renderer, close the game and run
+`python3 Tools/linux/patch_game.py --run Build/RunHybrid` from the project root.
+This regenerates the executable variants and leaves the original dump intact.
+
 ## Audio routing
 
 PipeWire can restore the game's stream into a desktop filter sink such as JamesDSP or a virtual

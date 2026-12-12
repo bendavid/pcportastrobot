@@ -1,0 +1,589 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Wed, 2 Dec 2026 02:00:00 +0100
+Subject: [PATCH] linux: sharp HUD with FSR frame generation (HUD-less copy
+ from the final composite)
+
+FSR frame generation interpolated Astro Bot's HUD with the picture, so
+text and icons smeared in every generated frame. FSR leaves the HUD
+alone when it is given the frame without it (HUDLessColor): it
+interpolates that image and takes every pixel in which the presented
+frame differs from it from the real frame. The hook's HUD-less copy
+waited for a HUD blended over a finished picture, which Astro Bot never
+draws: it renders the HUD into a layer of its own and combines it with
+the picture in one opaque pass into the display buffer (pixel program
+0x2c3545445213721e: image 0 the scene, 1 the UI layer, 2 a 1x1 constant;
+the pass also converts to the output's SDR or HDR encoding).
+
+That pass is now recorded a second time right after it, into a spare
+target of the colour target's view format and size, with the UI
+layer's descriptor pointing at a 1x1 texture holding an empty layer.
+The result goes through the existing CaptureHudless path, so it travels
+with the flip and becomes the frame's HUDLessColor.
+- CommitBindings keeps a copy of the composite's descriptor push (no
+  direct push for it); BeginCompositeRepeat ends the rendering
+  instance, opens one into the spare target and pushes the copy with
+  the UI image replaced; the draw is recorded again; EndCompositeRepeat
+  takes the copy, forgets the descriptors in effect and the draw run.
+- The composite computes scene * ui.a + ui.rgb: alpha is the UI's
+  transmittance, so an empty layer is (0, 0, 0, 1). All zeros blacked
+  the picture out, and FSR then took every pixel from the real frame.
+- Switches: ASTROHYBRID_FSRFG_HUD_COMPOSITE=<hash> (0: off),
+  ASTROHYBRID_FSRFG_HUD_UI=<image index> (default 1),
+  ASTROHYBRID_FSRFG_HUD_EMPTY="r,g,b,a", ASTROHYBRID_FSRFG_HUD_LOG=1
+  (the composite's images and target formats, once).
+  ASTROHYBRID_FSRFG_CAPTURE also writes up to 4 HUD-less copies
+  (hudless-<i>.raw).
+
+Title screen, headless (SDR), from captured images: the HUD-less copies
+are bit-identical to the presented frames except in the two HUD
+elements (PRESS ANY BUTTON, the copyright line). In those pixels the
+generated frames equal the next real frame in 99.3% (faint text edges
+are blended partially, by FSR's rule); the picture is still
+interpolated. Sky Garden with frame generation: 69.1 fps with the
+repeat, 69.3 without (2 runs each).
+---
+ src/graphics/host_gpu/renderer/dlss.cpp       | 159 ++++++++++++++++
+ src/graphics/host_gpu/renderer/fsr.cpp        | 170 ++++++++++++++++++
+ src/graphics/host_gpu/renderer/fsr.h          |  19 ++
+ .../renderer/pipeline/descriptors.cpp         |   6 +-
+ src/graphics/host_gpu/renderer/render.h       |  24 +++
+ src/graphics/host_gpu/renderer/renderDraw.cpp |  18 ++
+ 6 files changed, 395 insertions(+), 1 deletion(-)
+
+diff --git a/src/graphics/host_gpu/renderer/dlss.cpp b/src/graphics/host_gpu/renderer/dlss.cpp
+index 094b0511..cfad8d54 100644
+--- a/src/graphics/host_gpu/renderer/dlss.cpp
++++ b/src/graphics/host_gpu/renderer/dlss.cpp
+@@ -503,6 +503,165 @@ void RenderExecutor::NoteHudlessDraw(CommandBuffer& buffer) {
+ 	}
+ }
+ 
++void RenderExecutor::KeepHudlessPush(vk::PipelineLayout layout) {
++	m_hud_kept   = false;
++	m_hud_layout = layout;
++	m_hud_writes = m_descriptor_writes;
++	size_t images = 0, buffers = 0, texels = 0;
++	for (const auto& write: m_hud_writes) {
++		if (write.pNext != nullptr) {
++			return; // nothing this copy could carry over
++		}
++		images += write.pImageInfo != nullptr ? write.descriptorCount : 0;
++		buffers += write.pBufferInfo != nullptr ? write.descriptorCount : 0;
++		texels += write.pTexelBufferView != nullptr ? write.descriptorCount : 0;
++	}
++	m_hud_images.clear();
++	m_hud_buffers.clear();
++	m_hud_texels.clear();
++	m_hud_images.reserve(images);
++	m_hud_buffers.reserve(buffers);
++	m_hud_texels.reserve(texels);
++	for (auto& write: m_hud_writes) {
++		write.dstSet = nullptr;
++		if (write.pImageInfo != nullptr) {
++			const auto first = m_hud_images.size();
++			m_hud_images.insert(m_hud_images.end(), write.pImageInfo, write.pImageInfo + write.descriptorCount);
++			write.pImageInfo = m_hud_images.data() + first;
++		}
++		if (write.pBufferInfo != nullptr) {
++			const auto first = m_hud_buffers.size();
++			m_hud_buffers.insert(m_hud_buffers.end(), write.pBufferInfo, write.pBufferInfo + write.descriptorCount);
++			write.pBufferInfo = m_hud_buffers.data() + first;
++		}
++		if (write.pTexelBufferView != nullptr) {
++			const auto first = m_hud_texels.size();
++			m_hud_texels.insert(m_hud_texels.end(), write.pTexelBufferView,
++			                    write.pTexelBufferView + write.descriptorCount);
++			write.pTexelBufferView = m_hud_texels.data() + first;
++		}
++	}
++	m_hud_kept = true;
++}
++
++bool RenderExecutor::BeginCompositeRepeat(CommandBuffer& buffer, const PreparedBindings& pixel, const RenderColorInfo& color_info) {
++	const ImageId target = color_info.image_id;
++	const auto ui_index = static_cast<size_t>(m_hud_ui);
++	Image*     image    = target ? m_context.GetTextureCache().m_slot_images.try_get(target) : nullptr;
++	static std::atomic<uint32_t> logged {0};
++	const auto give_up = [&](const char* why) {
++		if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
++			std::printf("FSR FG: HUD-less composite not repeated: %s\n", why);
++			std::fflush(stdout);
++		}
++		Fsr::HudlessUnavailable();
++		return false;
++	};
++	if (!m_hud_kept) {
++		return give_up("its descriptors were not kept (a partial or set-based push)");
++	}
++	if (ui_index >= pixel.images.size() || !pixel.images[ui_index].image_view) {
++		return give_up("the UI layer image index is out of range");
++	}
++	if (image == nullptr || image->backing.image == nullptr || image->info.samples != 1 || image->backing.layers != 1) {
++		return give_up("the display buffer's image is not a plain 2D image");
++	}
++	const vk::ImageView ui = pixel.images[ui_index].image_view;
++	// ASTROHYBRID_FSRFG_HUD_LOG=1: the composite's images, once.
++	static const bool log_images = [] {
++		const char* value = std::getenv("ASTROHYBRID_FSRFG_HUD_LOG");
++		return value != nullptr && std::strcmp(value, "1") == 0;
++	}();
++	static bool images_logged = false;
++	if (log_images && !images_logged) {
++		images_logged = true;
++		for (size_t i = 0; i < pixel.images.size(); i++) {
++			const auto& binding = pixel.images[i];
++			Image*      bound   = binding.image_id ? m_context.GetTextureCache().m_slot_images.try_get(binding.image_id) : nullptr;
++			std::printf("FSR FG: HUD-less composite image %zu: %ux%u format %d guest 0x%llx%s\n", i,
++			            bound != nullptr ? bound->backing.extent.width : 0u, bound != nullptr ? bound->backing.extent.height : 0u,
++			            bound != nullptr ? static_cast<int>(bound->backing.format) : -1,
++			            bound != nullptr ? static_cast<unsigned long long>(bound->info.data.address) : 0ull,
++			            i == ui_index ? " (UI layer)" : "");
++		}
++		std::fflush(stdout);
++	}
++	buffer.EndRendering();
++	const auto cmd         = buffer.Handle();
++	const auto raw         = static_cast<VkCommandBuffer>(cmd);
++	const auto transparent = Fsr::TransparentTexture(raw);
++	if (transparent == VK_NULL_HANDLE) {
++		return give_up("no transparent texture");
++	}
++	bool replaced = false;
++	for (auto& info: m_hud_images) {
++		if (info.imageView == ui) {
++			info.imageView   = vk::ImageView(transparent);
++			info.imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal;
++			replaced         = true;
++		}
++	}
++	if (!replaced) {
++		return give_up("the UI layer is not among the pushed descriptors");
++	}
++	// The pipeline writes the target through its view format: the repeat's target has that format, so
++	// it holds the bits the display buffer's memory gets.
++	const auto format = static_cast<VkFormat>(color_info.desc.view_info.format);
++	const auto width  = image->backing.extent.width;
++	const auto height = image->backing.extent.height;
++	static bool formats_logged = false;
++	if (!formats_logged) {
++		formats_logged = true;
++		std::printf("FSR FG: HUD-less composite target: view format %d, image format %d, %ux%u\n", static_cast<int>(format),
++		            static_cast<int>(image->backing.format), width, height);
++		std::fflush(stdout);
++	}
++	VkImage     scratch = VK_NULL_HANDLE;
++	VkImageView view    = VK_NULL_HANDLE;
++	if (!Fsr::HudlessCompositeTarget(raw, format, width, height, scratch, view)) {
++		return give_up("no target image");
++	}
++	vk::RenderingAttachmentInfo color;
++	color.imageView   = vk::ImageView(view);
++	color.imageLayout = vk::ImageLayout::eColorAttachmentOptimal;
++	color.loadOp      = vk::AttachmentLoadOp::eDontCare;
++	color.storeOp     = vk::AttachmentStoreOp::eStore;
++	vk::RenderingInfo rendering;
++	rendering.renderArea           = vk::Rect2D {{0, 0}, {width, height}};
++	rendering.layerCount           = 1;
++	rendering.colorAttachmentCount = 1;
++	rendering.pColorAttachments    = &color;
++	cmd.beginRendering(rendering);
++	cmd.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, m_hud_layout, 0,
++	                         static_cast<uint32_t>(m_hud_writes.size()), m_hud_writes.data());
++	m_hud_cmd           = cmd;
++	m_hud_target        = scratch;
++	m_hud_target_format = format;
++	m_hud_target_width  = width;
++	m_hud_target_height = height;
++	m_hud_address       = image->info.data.address;
++	return true;
++}
++
++void RenderExecutor::EndCompositeRepeat(CommandBuffer& buffer) {
++	m_hud_cmd.endRendering();
++	Fsr::CaptureHudless(static_cast<VkCommandBuffer>(m_hud_cmd), m_hud_target, m_hud_target_format, m_hud_target_width,
++	                    m_hud_target_height, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
++	                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, m_hud_address);
++	// The descriptors in effect are the repeat's: the next draw pushes its own. No draw-run record
++	// is continued across it.
++	buffer.InvalidateDescriptors(vk::PipelineBindPoint::eGraphics);
++	m_run.valid        = false;
++	m_run_prev_valid   = false;
++	m_run_keepable     = false;
++	m_run_active       = false;
++	m_run_targets_kept = false;
++	for (auto& record: m_run_kept) {
++		record.valid = false;
++	}
++	m_hud_cmd = nullptr;
++}
++
+ ImageId RenderExecutor::UpscalerDepthFor(ImageId color) const {
+ 	ImageId depth {};
+ 	for (const auto& pair: Get().depth_pairs) {
+diff --git a/src/graphics/host_gpu/renderer/fsr.cpp b/src/graphics/host_gpu/renderer/fsr.cpp
+index e0ba4e15..93a980a6 100644
+--- a/src/graphics/host_gpu/renderer/fsr.cpp
++++ b/src/graphics/host_gpu/renderer/fsr.cpp
+@@ -133,6 +133,15 @@ bool DisplayAddress(uint64_t) {
+ void CaptureHudless(VkCommandBuffer, VkImage, VkFormat, uint32_t, uint32_t, VkImageLayout, VkAccessFlags, uint64_t) {}
+ void HudlessUnavailable() {}
+ void SetPresentHudless(uint64_t) {}
++int HudlessComposite(uint64_t, uint64_t) {
++	return -1;
++}
++bool HudlessCompositeTarget(VkCommandBuffer, VkFormat, uint32_t, uint32_t, VkImage&, VkImageView&) {
++	return false;
++}
++VkImageView TransparentTexture(VkCommandBuffer) {
++	return VK_NULL_HANDLE;
++}
+ 
+ #else
+ 
+@@ -261,6 +270,12 @@ struct State {
+ 	HudImage                        hud_source;
+ 	std::vector<HudImage>           hud_retired; // replaced by another size; freed with the process
+ 	HudImage                        present_hud; // present thread: the next present's
++	// The composite repeat (HudlessComposite): its colour target and the transparent texture.
++	HudImage                        hud_composite;
++	VkImageView                     hud_composite_view = VK_NULL_HANDLE;
++	HudImage                        hud_transparent;
++	VkImageView                     hud_transparent_view = VK_NULL_HANDLE;
++	bool                            hud_transparent_failed = false;
+ 	std::atomic<uint64_t>           hud_copies {0}, hud_unavailable {0};
+ 	uint64_t                        hud_used = 0; // context_mutex
+ 	std::array<HudRun, HUD_RUNS>    hud_runs {};
+@@ -1259,6 +1274,7 @@ struct CaptureState {
+ 	uint32_t                   taken    = 0;
+ 	bool                       done     = false;
+ 	std::vector<CapturedImage> images;
++	std::vector<CapturedImage> hudless; // HUD-less copies made meanwhile (CaptureHudlessImage)
+ };
+ 
+ CaptureState& Captures() {
+@@ -1436,6 +1452,40 @@ ffxReturnCode_t CapturePresentCallback(ffxCallbackDescFrameGenerationPresent* pa
+ 	return FFX_API_RETURN_OK;
+ }
+ 
++// The HUD-less copies (CaptureHudless, render thread) made while the presented images are captured,
++// up to 4: written as hudless-<i>.raw (kind 2 in capture.txt), to compare with the presented frames.
++// `image` is in SHADER_READ_ONLY_OPTIMAL before and after.
++void CaptureHudlessImage(VkCommandBuffer cmd, VkImage image, VkFormat format, uint32_t width, uint32_t height) {
++	if (CaptureCount() == 0) {
++		return;
++	}
++	auto&            c = Captures();
++	std::scoped_lock lock(c.mutex);
++	const auto       bytes = CaptureTexelBytes(format);
++	if (c.done || c.taken == 0 || c.hudless.size() >= 4 || bytes == 0) {
++		return;
++	}
++	CapturedImage captured {};
++	if (!CreateCaptureBuffer(static_cast<uint64_t>(width) * height * bytes, captured)) {
++		return;
++	}
++	auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
++	Barrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++	        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
++	VkBufferImageCopy region {};
++	region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++	region.imageExtent      = {width, height, 1};
++	d.vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, captured.buffer, 1, &region);
++	Barrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
++	        VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT);
++	captured.width    = width;
++	captured.height   = height;
++	captured.format   = format;
++	captured.hdr      = Get().display_hdr;
++	captured.recorded = NowNs();
++	c.hudless.push_back(captured);
++}
++
+ // Writes the captured images two seconds after the last copy was recorded (their command buffers
+ // have long completed by then) and frees them. Game present path.
+ void CaptureFlush() {
+@@ -1466,6 +1516,20 @@ void CaptureFlush() {
+ 		d.vkDestroyBuffer(s.device.device, image.buffer, nullptr);
+ 		d.vkFreeMemory(s.device.device, image.memory, nullptr);
+ 	}
++	for (size_t i = 0; i < c.hudless.size(); i++) {
++		auto&      image = c.hudless[i];
++		const auto name  = path / fmt::format("hudless-{:02}.raw", i);
++		if (FILE* file = std::fopen(name.c_str(), "wb"); file != nullptr) {
++			std::fwrite(image.mapped, 1, static_cast<size_t>(image.width) * image.height * CaptureTexelBytes(image.format), file);
++			std::fclose(file);
++		}
++		table += fmt::format("h{} 0 2 {} {} {} {} {}\n", i, image.width, image.height, static_cast<int>(image.format),
++		                     image.hdr ? 1 : 0, image.recorded);
++		d.vkUnmapMemory(s.device.device, image.memory);
++		d.vkDestroyBuffer(s.device.device, image.buffer, nullptr);
++		d.vkFreeMemory(s.device.device, image.memory, nullptr);
++	}
++	c.hudless.clear();
+ 	if (FILE* file = std::fopen((path / "capture.txt").c_str(), "w"); file != nullptr) {
+ 		std::fputs(table.c_str(), file);
+ 		std::fclose(file);
+@@ -2011,6 +2075,7 @@ void CaptureHudless(VkCommandBuffer cmd, VkImage source, VkFormat format, uint32
+ 	                 1, &blit, VK_FILTER_LINEAR);
+ 	Barrier(cmd, target.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+ 	        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
++	CaptureHudlessImage(cmd, target.image, display_format, display_width, display_height);
+ 	Barrier(cmd, source, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, layout,
+ 	        VK_ACCESS_TRANSFER_READ_BIT, access);
+ 	{
+@@ -2024,6 +2089,111 @@ void CaptureHudless(VkCommandBuffer cmd, VkImage source, VkFormat format, uint32
+ 	s.hud_copies.fetch_add(1, std::memory_order_relaxed);
+ }
+ 
++// The program and UI layer image of the final composite: ASTROHYBRID_FSRFG_HUD_COMPOSITE=<hash>
++// (default Astro Bot's 0x2c3545445213721e; 0 turns the repeat off), ASTROHYBRID_FSRFG_HUD_UI=<index>
++// (default 1: the program's images are the scene, then the UI layer).
++int HudlessComposite(uint64_t program_hash, uint64_t address) {
++	static const uint64_t composite = [] {
++		const char* value = std::getenv("ASTROHYBRID_FSRFG_HUD_COMPOSITE");
++		return value != nullptr ? std::strtoull(value, nullptr, 0) : 0x2c3545445213721eull;
++	}();
++	static const int ui = [] {
++		const char* value = std::getenv("ASTROHYBRID_FSRFG_HUD_UI");
++		return value != nullptr ? static_cast<int>(std::strtol(value, nullptr, 0)) : 1;
++	}();
++	auto& s = Get();
++	if (composite == 0 || program_hash != composite || !s.hud_enabled || !FrameGenActive() || s.hud_tried ||
++	    !DisplayAddress(address)) {
++		return -1;
++	}
++	s.hud_tried = true; // one copy per frame, whichever way it is taken
++	return ui;
++}
++
++bool CreateImageView(VkImage image, VkFormat format, VkImageView& view) {
++	VkImageViewCreateInfo info {};
++	info.sType            = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
++	info.image            = image;
++	info.viewType         = VK_IMAGE_VIEW_TYPE_2D;
++	info.format           = format;
++	info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++	return VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateImageView(Get().device.device, &info, nullptr, &view) == VK_SUCCESS;
++}
++
++bool HudlessCompositeTarget(VkCommandBuffer cmd, VkFormat format, uint32_t width, uint32_t height, VkImage& image,
++                            VkImageView& view) {
++	auto& s = Get();
++	auto& d = VULKAN_HPP_DEFAULT_DISPATCHER;
++	auto& t = s.hud_composite;
++	if (t.image == VK_NULL_HANDLE || t.format != format || t.width != width || t.height != height) {
++		if (t.image != VK_NULL_HANDLE) {
++			s.hud_retired.push_back(t); // its view stays with it, as the retired images do
++		}
++		t                    = {};
++		s.hud_composite_view = VK_NULL_HANDLE;
++		VkImageCreateInfo info {};
++		info.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
++		info.imageType     = VK_IMAGE_TYPE_2D;
++		info.format        = format;
++		info.extent        = {width, height, 1};
++		info.mipLevels     = 1;
++		info.arrayLayers   = 1;
++		info.samples       = VK_SAMPLE_COUNT_1_BIT;
++		info.tiling        = VK_IMAGE_TILING_OPTIMAL;
++		info.usage         = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++		info.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
++		info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++		VkMemoryRequirements requirements {};
++		if (d.vkCreateImage(s.device.device, &info, nullptr, &t.image) != VK_SUCCESS) {
++			t = {};
++			return false;
++		}
++		d.vkGetImageMemoryRequirements(s.device.device, t.image, &requirements);
++		if (!Allocate(requirements, t.memory) || d.vkBindImageMemory(s.device.device, t.image, t.memory, 0) != VK_SUCCESS ||
++		    !CreateImageView(t.image, format, s.hud_composite_view)) {
++			t = {};
++			return false;
++		}
++		t.format = format;
++		t.width  = width;
++		t.height = height;
++	}
++	Barrier(cmd, t.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0,
++	        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
++	image = t.image;
++	view  = s.hud_composite_view;
++	return true;
++}
++
++VkImageView TransparentTexture(VkCommandBuffer cmd) {
++	auto& s = Get();
++	if (s.hud_transparent_view != VK_NULL_HANDLE || s.hud_transparent_failed) {
++		return s.hud_transparent_view;
++	}
++	constexpr VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT;
++	if (!CreateImage(format, 1, 1, s.hud_transparent.image, s.hud_transparent.memory) ||
++	    !CreateImageView(s.hud_transparent.image, format, s.hud_transparent_view)) {
++		s.hud_transparent_failed = true;
++		s.hud_transparent_view   = VK_NULL_HANDLE;
++		return VK_NULL_HANDLE;
++	}
++	Barrier(cmd, s.hud_transparent.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
++	        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
++	// Astro Bot's composite keeps the UI's transmittance in alpha (scene * a + UI colour): an empty
++	// layer is (0, 0, 0, 1). ASTROHYBRID_FSRFG_HUD_EMPTY="r,g,b,a" sets another value.
++	VkClearColorValue empty {};
++	empty.float32[3] = 1.0f;
++	if (const char* value = std::getenv("ASTROHYBRID_FSRFG_HUD_EMPTY"); value != nullptr) {
++		std::sscanf(value, "%f,%f,%f,%f", &empty.float32[0], &empty.float32[1], &empty.float32[2], &empty.float32[3]);
++	}
++	const VkImageSubresourceRange range {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++	VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdClearColorImage(cmd, s.hud_transparent.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++	                                                   &empty, 1, &range);
++	Barrier(cmd, s.hud_transparent.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++	        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
++	return s.hud_transparent_view;
++}
++
+ void SetPresentHudless(uint64_t token) {
+ 	auto&    s = Get();
+ 	HudImage found {};
+diff --git a/src/graphics/host_gpu/renderer/fsr.h b/src/graphics/host_gpu/renderer/fsr.h
+index 69cb5632..745d08bb 100644
+--- a/src/graphics/host_gpu/renderer/fsr.h
++++ b/src/graphics/host_gpu/renderer/fsr.h
+@@ -102,6 +102,25 @@ void HudlessUnavailable();
+ // Present thread, while the present's commands are recorded: the token of the frame it shows.
+ void SetPresentHudless(uint64_t token);
+ 
++// HUD-less colour from the game's final composite (ASTROHYBRID_FSRFG_HUD_COMPOSITE). Astro Bot
++// draws its HUD into a layer of its own and combines it with the picture in one opaque pass into
++// the display buffer (pixel program 0x2c3545445213721e, which also converts to the output's HDR or
++// SDR encoding), so no draw ever blends a HUD over a finished picture and the copy above is never
++// taken. That pass is recorded a second time instead, into an image of the display buffer's format
++// and size, with the UI layer's descriptor pointing at an empty UI texture: the same picture
++// without the HUD, which CaptureHudless then takes as the frame's HUD-less copy.
++// A draw's pixel program and first colour target (render thread): the index of the UI layer among
++// the program's images when the draw is to be repeated without it, else -1. Once per frame.
++[[nodiscard]] int HudlessComposite(uint64_t program_hash, uint64_t address);
++// The repeat's colour target, created or resized as needed, in COLOR_ATTACHMENT_OPTIMAL after the
++// barrier recorded into `cmd` (content undefined).
++[[nodiscard]] bool HudlessCompositeTarget(VkCommandBuffer cmd, VkFormat format, uint32_t width, uint32_t height,
++                                          VkImage& image, VkImageView& view);
++// A 1x1 R16G16B16A16_SFLOAT texture holding an empty UI layer, (0, 0, 0, 1) (the composite keeps
++// the UI's transmittance in alpha), in SHADER_READ_ONLY_OPTIMAL, cleared through `cmd` the first
++// time. VK_NULL_HANDLE when it cannot be created.
++[[nodiscard]] VkImageView TransparentTexture(VkCommandBuffer cmd);
++
+ // Swapchain (presentation/window/swapchain.cpp). CreateSwapchain: false leaves the normal path.
+ [[nodiscard]] bool CreateSwapchain(const VkSwapchainCreateInfoKHR& info, VkSwapchainKHR* swapchain);
+ [[nodiscard]] bool OwnsSwapchain(VkSwapchainKHR swapchain);
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index bac7d7b2..64a53461 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -2904,8 +2904,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 	    PushShadowFreshSkipEnabled() &&
+ 	    std::ranges::any_of(prepared_bindings, [](const auto* prepared) { return prepared->fresh_upload; });
+ 	const int  direct_mode = DirectPushMode();
++	// The HUD-less composite repeat (Fsr::HudlessComposite) keeps a copy of the arrays: no direct push.
+ 	const bool direct_push = direct_mode == 1 && pipeline.uses_push_descriptors && known_miss_push &&
+-	                         !DescriptorOffsetAuditEnabled();
++	                         !DescriptorOffsetAuditEnabled() && m_hud_ui < 0;
+ 	// The stage's descriptor writes, built into m_descriptor_writes/_buffers/_images.
+ 	const auto build_stage = [&](PreparedBindings& descriptors) {
+ 		const auto& program = *descriptors.runtime->program;
+@@ -3399,6 +3400,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 			    PushShadowFreshSkipEnabled() &&
+ 			    std::ranges::any_of(prepared_bindings,
+ 			                        [](const auto* prepared) { return prepared->fresh_upload; });
++			if (m_hud_ui >= 0 && pipeline_bind_point == vk::PipelineBindPoint::eGraphics && !partial) [[unlikely]] {
++				KeepHudlessPush(pipeline.pipeline_layout);
++			}
+ 			const auto result = buffer.PushDescriptors(
+ 			    pipeline_bind_point, pipeline.pipeline_layout, 0,
+ 			    static_cast<uint32_t>(m_descriptor_writes.size()), m_descriptor_writes.data(),
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index de88f0a0..c28f7346 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -1244,6 +1244,15 @@ private:
+ 	// that starts the HUD is prepared; and the cache image of a display buffer a draw targets.
+ 	void NoteHudlessDraw(CommandBuffer& buffer);
+ 	void NoteHudlessTarget(const RenderColorInfo& color);
++	// ASTROHYBRID_FSRFG HUD-less copy from the game's final composite (Fsr::HudlessComposite):
++	// CommitBindings keeps a copy of the draw's descriptor push; after the draw, BeginCompositeRepeat
++	// ends the rendering instance, opens one into a spare target, pushes the copy with the UI
++	// layer's image replaced by a transparent texture and returns true; the caller records the same
++	// draw again, and EndCompositeRepeat ends the instance and takes the HUD-less copy.
++	void KeepHudlessPush(vk::PipelineLayout layout);
++	[[nodiscard]] bool BeginCompositeRepeat(CommandBuffer& buffer, const PreparedBindings& pixel,
++	                                        const RenderColorInfo& color_info);
++	void EndCompositeRepeat(CommandBuffer& buffer);
+ 	void                      ResetBindings();
+ 	// `site` names the caller's stage and table kind; it only selects the entry checked first.
+ 	// *fresh (optional): set when the returned range was allocated by this call (no earlier upload
+@@ -1289,6 +1298,21 @@ private:
+ 	std::vector<vk::DescriptorImageInfo>  m_descriptor_images;
+ 	std::vector<vk::WriteDescriptorSet>   m_descriptor_writes;
+ 	std::vector<uint32_t>                 m_image_occurrences;
++	// The HUD-less composite repeat (BeginCompositeRepeat): the UI layer's image index for the draw
++	// in progress (-1: no repeat), the kept push and the repeat's target.
++	int                                   m_hud_ui   = -1;
++	bool                                  m_hud_kept = false;
++	vk::PipelineLayout                    m_hud_layout;
++	std::vector<vk::WriteDescriptorSet>   m_hud_writes;
++	std::vector<vk::DescriptorImageInfo>  m_hud_images;
++	std::vector<vk::DescriptorBufferInfo> m_hud_buffers;
++	std::vector<vk::BufferView>           m_hud_texels;
++	vk::CommandBuffer                     m_hud_cmd;
++	VkImage                               m_hud_target        = VK_NULL_HANDLE;
++	VkFormat                              m_hud_target_format = VK_FORMAT_UNDEFINED;
++	uint32_t                              m_hud_target_width  = 0;
++	uint32_t                              m_hud_target_height = 0;
++	uint64_t                              m_hud_address       = 0;
+ 	struct ShaderUploadEntry {
+ 		uint64_t tick = 0;
+ 		uint64_t hash = 0;
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 45063adb..2c04c3c4 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -4186,6 +4186,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	// attachments by colour target, and the game's temporal upscale replaced by DLSS, FSR or XeSS
+ 	// (one of them, in that order). A replaced draw records nothing else; like a skipped one
+ 	// (KYTY_PIPELINE_SKIP below) no run record may be continued across it.
++	m_hud_ui   = -1;
++	m_hud_kept = false;
+ 	if (Dlss::Requested() || FrameGen::Requested() || Fsr::Requested() || Xess::Requested() ||
+ 	    Fsr4::Requested()) [[unlikely]] {
+ 		NoteDlssTargets(std::span<const RenderColorInfo> {state.color_info, state.color_count},
+@@ -4193,6 +4195,12 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		// ASTROHYBRID_FSRFG (fsr.h): the display buffers' cache images, for the HUD-less copy.
+ 		if (state.color_count != 0 && Fsr::FrameGenActive()) {
+ 			NoteHudlessTarget(state.color_info[0]);
++			// The game's final composite is repeated without its UI layer after it is recorded.
++			if (state.color_count == 1 && !state.depth_info.image_id && state.ps_active &&
++			    bindings.pixel.has_value() && bindings.pixel->runtime != nullptr) {
++				m_hud_ui = Fsr::HudlessComposite(bindings.pixel->runtime->program->shader_hash,
++				                                 state.color_info[0].desc.info.data.address);
++			}
+ 		}
+ 		if (FrameGen::Active() && state.ps_active && bindings.pixel.has_value()) {
+ 			NoteFrameGenCamera(*bindings.pixel);
+@@ -4625,6 +4633,16 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	} else {
+ 		EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
+ 	}
++	// ASTROHYBRID_FSRFG HUD-less copy: the same draw again, without the UI layer, into a spare target.
++	if (m_hud_ui >= 0) [[unlikely]] {
++		if (!mesh_active && indirect == nullptr && bindings.pixel.has_value() &&
++		    BeginCompositeRepeat(buffer, *bindings.pixel, state.color_info[0])) {
++			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
++			EndCompositeRepeat(buffer);
++		}
++		m_hud_ui   = -1;
++		m_hud_kept = false;
++	}
+ 	draw_cmd_scope.Stop();
+ 	CommitStats::StepMark(CommitStats::Step::DrawCmd);
+ 	static const bool occlusion_draw_rows = [] {
+-- 
+2.0
+

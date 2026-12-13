@@ -276,6 +276,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         # 128 draws prepared ahead instead of 32: the slow preparations finish before the command
         # processor reaches them (its wait for them 1.18 -> 0.87 ms per frame, ~+1.3%).
         env.setdefault("KYTY_DRAW_PREP_WINDOW", "128")
+        # Verified AstroHybrid / RADV zero-quality-loss fast paths.
+        env.setdefault("KYTY_UFFD_WP", "1")
+        env.setdefault("ASTROHYBRID_VIDEO_PACING", "1")
+        env.setdefault("ASTROHYBRID_LOW_LATENCY", "slack")
+        env.setdefault("ASTROHYBRID_OPT_1", "1")
+        env.setdefault("ASTROHYBRID_COMMIT_EPOCH_FASTPATH", "1")
+        env.setdefault("KYTY_HOST_FTZ_INPUTS", "1")
+        env.setdefault("radv_disable_dcc_stores", "true")
+        env.setdefault("RADV_PERFTEST", "gewave32")
         # The DualSense trigger-effect state AnyPS5's libScePad computes from the game's effect and
         # the trigger's travel (patch 0024). Astro Bot ignores trigger actions while the state reads 0
         # (the frog gloves' punch, for one), and the library answers 0 unless this is 1. The Windows

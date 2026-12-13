@@ -1,0 +1,164 @@
+#!/bin/bash
+# Astro Bot through AstroHybrid (Tools/linux/astrobot-hybrid), EU dump PPSA21567.
+# Defaults are the settings measured fastest with zero image-quality loss on this machine:
+#   - Kyty's engine preset (u59-preset.json, applied by Tools/linux/astrohybrid.py): CP recorder
+#     and sequencer threads, draw runs, shader codegen and GPU/CP fast paths
+#   - Kyty's automatic dual-CCD X3D V-Cache placement (KYTY_VCACHE_PLACEMENT=auto, pin=0):
+#     reserves a dedicated V-Cache CCD0 core for CP and keeps DrawPrep/Recorder on CCD0 while
+#     offloading cold threads to CCD1 (Sky Garden uncapped: 82-87 fps vs 76 fps with --pin)
+#   - KYTY_UFFD_WP=1 (userfaultfd write tracking, also defaulted in astrohybrid.py)
+#   - PS5 Pro mode (ASTROHYBRID_PRO=1, patches 0007/0008): the game renders its Pro path and PSSR
+#     upscales 1920x1080 to 3840x2160 through FSR 4.1.2 INT8
+#   - fixed 1920x1080 render resolution in Pro mode (ASTROHYBRID_RENDER_LEVEL=0, Kyty patch 0019,
+#     the default of Tools/linux/astrohybrid.py)
+#   - FSR 3.1 frame generation (ASTROHYBRID_FSRFG=1, patch 0012): one generated frame between
+#     rendered ones, through Build/fsr3/libamd_fidelityfx_framegeneration_vk.so
+#   - frame-rate limit (ASTROHYBRID_FPS_LIMIT) instead of the game's own 60: 112 rendered fps with
+#     frame generation (224 shown), 224 without, just under a 240 Hz adaptive-sync display
+#   - videos in real time (ASTROHYBRID_VIDEO_PACING=1, AnyPS5 patch 0003)
+#   - FIFO vsync (KYTY_GPU_PRESENT_MODE=Fifo): tear-free; with adaptive sync each frame presents at
+#     the game's own rate
+#   - FSR 4.1.2 (INT8 model on RX 7900 XTX) through ffx-vk-linux (ASTROHYBRID_FSR=fsr4), else FSR 3.1
+#   - real-time game speed (ASTROHYBRID_GAME_SPEED=1; F6 in game toggles fixed 60 Hz step)
+#   - HDR10 output (KYTY_GPU_HDR=1, patch 0006; F9 in game opens calibration patterns)
+#   - soft command-buffer assert (AstroBot-SoftAssert, Tools/linux/patch_game.py)
+#   - motion controls (ASTROHYBRID_PAD_MOTION=1)
+#   - low latency (ASTROHYBRID_LOW_LATENCY=slack, 2.0 ms cushion + CP early-wake): trims excess
+#     CP queue wait and FPS-cap/VSync holds without the ~69 fps ceiling of the old 1.8-frame pacer.
+#     Matches uncapped Sky Garden FPS (~80-83 fps, ~30 ms latency) and default --fg (~73-75 rendered
+#     fps, 32 ms), cuts Aztec latency 34 -> 26 ms (~92 fps), and cuts 60-capped latency 83 -> 29 ms.
+#     Pass --low-latency for the aggressive 1.8-frame pacer or --no-low-latency to disable sleeping.
+#
+# usage: astrobot-hybrid [options] [-- extra run.sh args]
+#   -h, --help      show this help
+#   --base          base PS5 mode instead of Pro (--no-pro is the same, --pro is the default)
+#   --render-res R  Pro mode's render resolution before upscale to 3840x2160: 1080 (default),
+#                   1368, 1872, 2160, or auto for dynamic resolution
+#   --no-fsr        PSSR's bilinear scale (with --base: the game's own temporal upscale)
+#   --fsr3          FSR 3.1 instead of FSR 4.1.2
+#   --fps-limit N   cap the rendered frame rate: 30..240 or unlimited (default 112 with frame
+#                   generation, 224 with --no-fg, 60 with --no-game-speed). Ctrl+F2 cycles caps.
+#   --no-fg         no frame generation (--fg is the default)
+#   --no-game-speed the game's fixed 1/60 s step (slow motion below 60 fps); keeps the 60 cap
+#   --vsync-mailbox Mailbox presentation instead of FIFO
+#   --no-vsync      Immediate presentation (may tear in fullscreen)
+#   --no-hdr        SDR output
+#   --no-motion     motion controls off
+#   --low-latency   use Kyty's aggressive 1.8-frame pacer (~26 ms latency, costs ~10-15 fps uncapped)
+#   --no-low-latency  disable pacer sleeps completely (default is smart queue-slack pacer)
+#   --hdr-peak N    peak luminance the game is told, in nits (default: what KWin reports)
+#   --hdr-full-frame N  full-screen luminance the game is told, in nits
+#   --hdr-no-passthrough  HDR10 through the Vulkan driver's color space instead
+#   --hard-assert   the stock command-buffer assert
+#   --nonrt         the AstroBot-NonRT variant (disables RT passes)
+#   --size WxH      window / presentation size (default 1920x1080)
+#   --fullscreen    start in desktop fullscreen (F11 / Alt+Enter toggles)
+#   --pin           restrict the whole process to CCD0 (taskset -c 0-7,16-23) instead of Kyty's
+#                   automatic dual-CCD X3D placement
+#   --no-pin        disable V-Cache CCD placement (KYTY_VCACHE_PLACEMENT=off)
+#   --gui           open the AstroHybrid Avalonia launcher instead
+#   --fps-log       print "[fps] frame=... fps=..." once a second
+set -euo pipefail
+SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
+ROOT=$(cd "$(dirname "$SCRIPT_PATH")/../.." && pwd)
+fsr=fsr4 exe=AstroBot size=1920x1080 pin=0 no_vcache=0 gui=0 speed=1 hdr=1 motion=1 pro=1 fps_limit= vsync=1 fg=1 soft_assert=1 low_latency=slack render_res=
+extra=()
+while [ $# -gt 0 ]; do
+	case $1 in
+		-h|--help)
+			sed -n '2,60p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'
+			exit 0
+			;;
+		--no-fsr) fsr=off ;;
+		--fsr3) fsr=fsr3 ;;
+		--pro) pro=1 ;;
+		--base|--no-pro) pro=0 ;;
+		--fps-limit) fps_limit=$2; shift ;;
+		--render-res) render_res=$2; shift ;;
+		--no-game-speed) speed=0 ;;
+		--fg) fg=1 ;;
+		--no-fg) fg=0 ;;
+		--no-vsync) vsync=0 ;;
+		--vsync-fifo) vsync=1 ;;
+		--vsync-mailbox) vsync=mailbox ;;
+		--no-hdr) hdr=0 ;;
+		--no-motion) motion=0 ;;
+		--no-low-latency) low_latency=off ;;
+		--low-latency) low_latency=1 ;;
+		--hdr-peak) export KYTY_GPU_HDR_PEAK_NITS=$2; shift ;;
+		--hdr-full-frame) export KYTY_GPU_HDR_FULL_FRAME_NITS=$2; shift ;;
+		--hdr-no-passthrough) export KYTY_HDR_NO_PASSTHROUGH=1 ;;
+		--nonrt) exe=AstroBot-NonRT ;;
+		--hard-assert) soft_assert=0 ;;
+		--size) size=$2; shift ;;
+		--fullscreen) extra+=(--env KYTY_GPU_FULLSCREEN 1) ;;
+		--pin) pin=1 ;;
+		--no-pin) pin=0; no_vcache=1 ;;
+		--gui) gui=1 ;;
+		--fps-log) export ASTROHYBRID_FPS_LOG=1 ;;
+		--) shift; extra+=("$@"); break ;;
+		*) echo "unknown option $1 (run $0 --help)" >&2; exit 2 ;;
+	esac
+	shift
+done
+if [ "$no_vcache" = 1 ]; then
+	export KYTY_VCACHE_PLACEMENT=off
+fi
+export KYTY_UFFD_WP=${KYTY_UFFD_WP:-1}
+export KYTY_HOST_FTZ_INPUTS=${KYTY_HOST_FTZ_INPUTS:-1}
+export ASTROHYBRID_PRO=$pro
+case $render_res in
+	'') if [ "$pro" = 1 ]; then export ASTROHYBRID_RENDER_LEVEL=${ASTROHYBRID_RENDER_LEVEL:-0}; fi ;;
+	1080|1368|1872|2160|auto) export ASTROHYBRID_RENDER_LEVEL=$render_res ;;
+	*) echo "--render-res takes 1080, 1368, 1872, 2160 or auto" >&2; exit 2 ;;
+esac
+export ASTROHYBRID_VIDEO_PACING=${ASTROHYBRID_VIDEO_PACING:-1}
+if [ -z "$fps_limit" ]; then
+	if [ "$speed" != 1 ]; then
+		fps_limit=60
+	elif [ "$fg" = 1 ]; then
+		fps_limit=112
+	else
+		fps_limit=224
+	fi
+fi
+if [ "$fg" = 1 ]; then
+	export ASTROHYBRID_FSRFG=1
+fi
+case $vsync in 1) present=Fifo ;; mailbox) present=Mailbox ;; *) present=Immediate ;; esac
+present=${KYTY_GPU_PRESENT_MODE:-$present}
+[ "$fsr" = fsr4 ] && [ ! -e "$ROOT/Build/RunHybrid/fsr4/libamd_fidelityfx_loader_vk.so" ] && fsr=fsr3
+[ "$speed" = 1 ] && extra=(--env ASTROHYBRID_GAME_SPEED 1 "${extra[@]}")
+[ "$hdr" = 1 ] && export KYTY_GPU_HDR=${KYTY_GPU_HDR:-1}
+export ASTROHYBRID_PAD_MOTION=${ASTROHYBRID_PAD_MOTION:-$motion}
+case $low_latency in
+	1) export ASTROHYBRID_LOW_LATENCY=${ASTROHYBRID_LOW_LATENCY:-1} ;;
+	slack) export ASTROHYBRID_LOW_LATENCY=${ASTROHYBRID_LOW_LATENCY:-slack} ;;
+	off) export ASTROHYBRID_LOW_LATENCY=off ;;
+esac
+pin_cmd=()
+[ "$pin" = 1 ] && pin_cmd=(taskset -c 0-7,16-23)
+# Rotating session log: ~/.local/state/astrobot-hybrid/session.log (+ session-1..9.log).
+log_dir=${XDG_STATE_HOME:-$HOME/.local/state}/astrobot-hybrid
+mkdir -p "$log_dir"
+for i in 8 7 6 5 4 3 2 1; do
+	if [ -e "$log_dir/session-$i.log" ]; then
+		mv -f "$log_dir/session-$i.log" "$log_dir/session-$((i + 1)).log"
+	fi
+done
+if [ -e "$log_dir/session.log" ]; then
+	mv -f "$log_dir/session.log" "$log_dir/session-1.log"
+fi
+log=$log_dir/session.log
+echo "astrobot-hybrid: output also in $log"
+exec > >(tee "$log") 2>&1
+if [ "$gui" = 1 ]; then
+	exec "${pin_cmd[@]}" "$ROOT/Tools/linux/launch-gui.sh"
+fi
+if [ "$soft_assert" = 1 ] && [ -e "$ROOT/Build/RunHybrid/$exe-SoftAssert" ]; then
+	exe=$exe-SoftAssert
+fi
+exec "${pin_cmd[@]}" "$ROOT/Tools/linux/run.sh" run --hybrid --exe "$exe" \
+	--env ASTROHYBRID_FSR "$fsr" --env ASTROHYBRID_FPS_LIMIT "$fps_limit" \
+	--env KYTY_GPU_PRESENT_MODE "$present" --env KYTY_GPU_WIDTH "${size%x*}" --env KYTY_GPU_HEIGHT "${size#*x}" \
+	"${extra[@]}"

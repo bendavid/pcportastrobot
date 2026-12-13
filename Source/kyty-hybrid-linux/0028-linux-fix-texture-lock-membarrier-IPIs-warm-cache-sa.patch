@@ -1,0 +1,468 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 13 Dec 2026 21:14:16 +0100
+Subject: [PATCH] linux: fix texture-lock membarrier IPIs, warm cache saves,
+ and slack pacer
+
+Fixes five sources of frame-time spikes, dips, and excess latency:
+
+- Revert TextureCache::m_lock from AsymmetricTrackingLock to
+  TrackingSpinLock (removing AsymmetricTrackingLock and its
+  SYS_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED) IPI storms during
+  TextureCache::InvalidateMemory / world-map level streaming, while
+  keeping RenderMutex asymmetric where RequesterLock is uncontended).
+- Remove KYTY_SUBMIT_WAIT_BEFORE_SIGNAL=1 from tools/u59-preset.json so
+  RADV's graphics queue does not stall on host-signaled timeline
+  semaphores during streaming bursts.
+- Avoid counting already-known pipelines and 0 ms cache hits in
+  PipelineCache (PrefetchState, ComputePrewarm, RtState), eliminating
+  redundant periodic 414 MB driver-cache serialization stalls.
+- Refine ASTROHYBRID_LOW_LATENCY=slack pacing: instant sleep reset on
+  frame-time spikes (>1.5x period and >12 ms), sharper 0.5x backoff on
+  missed deadlines / uncapped early wakes, single-frame cap_held guard
+  to re-enable CP early-wake immediately on a late frame, conservative
+  smoothed CP-queue floor (>=3 ms) when uncapped, and 0.85x max sleep
+  fraction when firmly capped.
+- Place QueueSubmissionBroker::Worker, StagingCopier::Worker (with
+  service priority), and PresentThread on ThreadRole::Host (CCD0), and
+  skip redundant sched_setaffinity() syscalls in SetTidAffinity().
+---
+ src/common/cpuPlacement.cpp                   |  5 +
+ src/graphics/host_gpu/parkingLock.h           | 37 -------
+ src/graphics/host_gpu/queueSubmission.cpp     |  1 +
+ src/graphics/host_gpu/regionManager.h         | 99 -------------------
+ .../host_gpu/renderer/cache/textureCache.h    |  2 +-
+ .../host_gpu/renderer/image/stagingCopier.cpp |  4 +
+ .../renderer/pipeline/pipelineCache.cpp       |  9 +-
+ .../host_gpu/renderer/renderContext.cpp       |  2 -
+ src/graphics/presentation/videoOut.cpp        |  1 +
+ .../presentation/window/lowLatency.cpp        | 62 +++++++++---
+ tools/u59-preset.json                         |  1 -
+ 11 files changed, 65 insertions(+), 158 deletions(-)
+
+diff --git a/src/common/cpuPlacement.cpp b/src/common/cpuPlacement.cpp
+index 6c6b196a..8fad3c09 100644
+--- a/src/common/cpuPlacement.cpp
++++ b/src/common/cpuPlacement.cpp
+@@ -730,6 +730,11 @@ void SetTidAffinity(pid_t tid, uint64_t mask) {
+ 			CPU_SET(cpu, &set);
+ 		}
+ 	}
++	cpu_set_t current;
++	CPU_ZERO(&current);
++	if (sched_getaffinity(tid, sizeof(current), &current) == 0 && CPU_EQUAL(&current, &set)) {
++		return;
++	}
+ 	(void)sched_setaffinity(tid, sizeof(set), &set);
+ }
+ 
+diff --git a/src/graphics/host_gpu/parkingLock.h b/src/graphics/host_gpu/parkingLock.h
+index 082c03c6..a9378262 100644
+--- a/src/graphics/host_gpu/parkingLock.h
++++ b/src/graphics/host_gpu/parkingLock.h
+@@ -15,46 +15,9 @@
+ #if defined(_M_X64) || defined(__x86_64__)
+ #include <immintrin.h>
+ #endif
+-#if defined(_WIN32)
+-#include <windows.h>
+-#elif defined(__linux__)
+-#include <linux/membarrier.h>
+-#include <sys/syscall.h>
+-#include <unistd.h>
+-#endif
+ 
+ namespace Libs::Graphics {
+ 
+-// True only on the single CP (GPU) thread while RenderMutex::BecomeOwner() is active.
+-inline thread_local bool g_asymmetric_gpu_owner = false;
+-
+-[[nodiscard]] inline bool AsymmetricLockAvailable() noexcept {
+-	static const bool available = [] {
+-#if defined(_WIN32) || defined(__linux__)
+-		const auto* value = std::getenv("KYTY_RENDER_LOCK_ASYMMETRIC");
+-		if (value == nullptr || std::strcmp(value, "1") != 0) {
+-			return false;
+-		}
+-#endif
+-#if defined(_WIN32)
+-		return true;
+-#elif defined(__linux__)
+-		return ::syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0;
+-#else
+-		return false;
+-#endif
+-	}();
+-	return available;
+-}
+-
+-inline void FlushAsymmetricStores() noexcept {
+-#if defined(_WIN32)
+-	::FlushProcessWriteBuffers();
+-#elif defined(__linux__)
+-	(void)::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0);
+-#endif
+-}
+-
+ // KYTY_TRACKER_LOCK_PARK=0: the resource-tracking locks (memory tracker regions, texture cache,
+ // page manager regions) spin until they are free, as before.
+ [[nodiscard]] inline bool TrackerLockParkEnabled() {
+diff --git a/src/graphics/host_gpu/queueSubmission.cpp b/src/graphics/host_gpu/queueSubmission.cpp
+index 48fe3a9e..9974ab11 100644
+--- a/src/graphics/host_gpu/queueSubmission.cpp
++++ b/src/graphics/host_gpu/queueSubmission.cpp
+@@ -153,6 +153,7 @@ void QueueSubmissionBroker::Enqueue(QueuedSubmission submission) {
+ void QueueSubmissionBroker::Worker() {
+ 	KYTY_PROFILER_THREAD("Vulkan queue submission");
+ 	// It only blocks between submissions; the CP's work reaches the GPU through it.
++	Common::PlaceCurrentThread(Common::ThreadRole::Host);
+ 	Common::RaiseServiceThreadPriority();
+ 	uint32_t placement_count = 0; // placement samples (common/cpuPlacement.h), every 16th drain
+ 	for (;;) {
+diff --git a/src/graphics/host_gpu/regionManager.h b/src/graphics/host_gpu/regionManager.h
+index a7fb7ecc..dda8cb1a 100644
+--- a/src/graphics/host_gpu/regionManager.h
++++ b/src/graphics/host_gpu/regionManager.h
+@@ -98,105 +98,6 @@ private:
+ 
+ static_assert(std::atomic_uint32_t::is_always_lock_free);
+ 
+-// Asymmetric Dekker/membarrier lock for TextureCache::m_lock: the CP (GPU) thread acquires and
+-// releases with plain stores (zero LOCK CMPXCHG / LOCK XCHG), while rare non-CP threads (write
+-// faults) serialize on m_slow_lock and issue FlushAsymmetricStores() (membarrier PRIVATE_EXPEDITED).
+-class AsymmetricTrackingLock final {
+-public:
+-	AsymmetricTrackingLock() noexcept: m_asymmetric(AsymmetricLockAvailable()) {}
+-
+-	void lock() noexcept {
+-		if (m_asymmetric && g_asymmetric_gpu_owner) [[likely]] {
+-			if (m_busy.load(std::memory_order_relaxed) != 0 || m_owner_slow) [[unlikely]] {
+-				EXIT("recursive texture cache tracking lock\n");
+-			}
+-			m_busy.store(1, std::memory_order_relaxed);
+-			std::atomic_signal_fence(std::memory_order_seq_cst);
+-			if (m_requested.load(std::memory_order_acquire) != 0) [[unlikely]] {
+-				OwnerLockSlow();
+-			}
+-			return;
+-		}
+-		RequesterLock();
+-	}
+-
+-	void unlock() noexcept {
+-		if (m_asymmetric && g_asymmetric_gpu_owner) [[likely]] {
+-			if (m_owner_slow) [[unlikely]] {
+-				OwnerUnlockSlow();
+-				return;
+-			}
+-			m_busy.store(0, std::memory_order_release);
+-			return;
+-		}
+-		RequesterUnlock();
+-	}
+-
+-	[[nodiscard]] bool try_lock() noexcept {
+-		if (m_asymmetric && g_asymmetric_gpu_owner) [[likely]] {
+-			if (m_busy.load(std::memory_order_relaxed) != 0 || m_owner_slow) {
+-				return false;
+-			}
+-			m_busy.store(1, std::memory_order_relaxed);
+-			std::atomic_signal_fence(std::memory_order_seq_cst);
+-			if (m_requested.load(std::memory_order_acquire) != 0) {
+-				m_busy.store(0, std::memory_order_release);
+-				return false;
+-			}
+-			return true;
+-		}
+-		if (!m_slow_lock.try_lock()) {
+-			return false;
+-		}
+-		if (m_asymmetric) {
+-			m_requested.store(1, std::memory_order_relaxed);
+-			std::atomic_thread_fence(std::memory_order_seq_cst);
+-			FlushAsymmetricStores();
+-			if (m_busy.load(std::memory_order_acquire) != 0) {
+-				m_requested.store(0, std::memory_order_release);
+-				m_slow_lock.unlock();
+-				return false;
+-			}
+-		}
+-		return true;
+-	}
+-
+-private:
+-	[[gnu::noinline]] void OwnerLockSlow() noexcept {
+-		m_busy.store(0, std::memory_order_release);
+-		m_slow_lock.lock();
+-		m_owner_slow = true;
+-	}
+-	[[gnu::noinline]] void OwnerUnlockSlow() noexcept {
+-		m_owner_slow = false;
+-		m_slow_lock.unlock();
+-	}
+-	[[gnu::noinline]] void RequesterLock() noexcept {
+-		m_slow_lock.lock();
+-		if (!m_asymmetric) {
+-			return;
+-		}
+-		m_requested.store(1, std::memory_order_relaxed);
+-		std::atomic_thread_fence(std::memory_order_seq_cst);
+-		FlushAsymmetricStores();
+-		while (m_busy.load(std::memory_order_acquire) != 0) {
+-			TrackerLockRelax();
+-		}
+-	}
+-	[[gnu::noinline]] void RequesterUnlock() noexcept {
+-		if (m_asymmetric) {
+-			m_requested.store(0, std::memory_order_release);
+-		}
+-		m_slow_lock.unlock();
+-	}
+-
+-	alignas(64) std::atomic<uint32_t> m_busy {0};
+-	bool                              m_owner_slow = false;
+-	alignas(64) std::atomic<uint32_t> m_requested {0};
+-	bool                              m_asymmetric = false;
+-	TrackingSpinLock                  m_slow_lock;
+-};
+-
+ class RegionManager final {
+ public:
+ 	RegionManager(PageManager& page_manager, uint64_t cpu_addr)
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
+index f1d76351..9aab5144 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -578,7 +578,7 @@ private:
+ 
+ 	GraphicContext&                                   m_graphics;
+ 	CommandScheduler&                                 m_scheduler;
+-	AsymmetricTrackingLock                            m_lock;
++	TrackingSpinLock                                  m_lock;
+ 	PageManager&                                      m_page_manager;
+ 	BlitHelper                                        m_blit_helper;
+ 	TileManager                                       m_tiler;
+diff --git a/src/graphics/host_gpu/renderer/image/stagingCopier.cpp b/src/graphics/host_gpu/renderer/image/stagingCopier.cpp
+index 50da96cb..aa673032 100644
+--- a/src/graphics/host_gpu/renderer/image/stagingCopier.cpp
++++ b/src/graphics/host_gpu/renderer/image/stagingCopier.cpp
+@@ -1,9 +1,11 @@
+ #include "graphics/host_gpu/renderer/image/stagingCopier.h"
+ 
+ #include "common/assert.h"
++#include "common/cpuPlacement.h"
+ #include "common/hangWatchdog.h"
+ #include "common/logging/log.h"
+ #include "common/profiler.h"
++#include "common/threads.h"
+ #include "graphics/host_gpu/graphicContext.h"
+ #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+ #include "kernel/memory.h"
+@@ -106,6 +108,8 @@ void StagingCopier::Run(Job& job) {
+ 
+ void StagingCopier::Worker(std::stop_token stop) {
+ 	KYTY_PROFILER_THREAD("Texture staging copies");
++	Common::PlaceCurrentThread(Common::ThreadRole::Host);
++	Common::RaiseServiceThreadPriority();
+ 	(void)stop;
+ 	for (;;) {
+ 		Job job;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index f8b084b8..7741fbec 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -4521,10 +4521,12 @@ struct PipelineCache::PrefetchState {
+ 			    Result result {std::make_unique<Pipeline>()};
+ 			    const auto begin = CompileClockNs();
+ 			    GraphicsPipelineCreateHook keyed_hook;
++			    bool                       was_known = false;
+ 			    if (keyed && (cache.m_known != nullptr || cache.m_journal != nullptr)) {
+ 				    keyed_hook = [&](const vk::GraphicsPipelineCreateInfo& info,
+ 				                     std::span<const uint32_t> layout_signature, vk::Pipeline* pipeline) {
+ 					    result.content    = DescribeGraphicsPipeline(info, layout_signature);
++					    was_known         = cache.IsKnownPipeline(result.content.key);
+ 					    const auto made   = cache.m_graphics.device.createGraphicsPipelines(
+                             cache.m_driver_cache, 1, &info, nullptr, pipeline);
+ 					    if (made == vk::Result::eSuccess) cache.NoteKnownPipeline(result.content.key);
+@@ -4545,7 +4547,7 @@ struct PipelineCache::PrefetchState {
+ 			        .id = programs.vertex[0].id, .id2 = pixel_copy ? programs.pixel.id : 0,
+ 			        .pipeline_ns = result.compile_ns, .total_ns = result.compile_ns,
+ 			        .detail = "prefetch-worker"});
+-			    cache.NotePipelineCreated(result.compile_ns);
++			    if (!was_known) cache.NotePipelineCreated(result.compile_ns);
+ 			    return result;
+ 		    });
+ 		auto future = task->get_future();
+@@ -4782,7 +4784,7 @@ struct PipelineCache::RtState {
+ 			                          .total_ns    = built.ns,
+ 			                          .detail      = "rt-background"});
+ 		}
+-		cache.NotePipelineCreated(built.ns);
++		if (built.ns >= 1'000'000ull) cache.NotePipelineCreated(built.ns);
+ 		PipelineCacheLog("Software RT pipeline of compute shader 0x{:016x} built in {:.0f} ms, ready {} ms "
+ 		                 "after it was first needed",
+ 		                 job.shader_hash, static_cast<double>(built.ns) / 1.0e6, waited_ms);
+@@ -4962,8 +4964,9 @@ struct PipelineCache::ComputePrewarm {
+ 			failed.fetch_add(1, std::memory_order_relaxed);
+ 			return;
+ 		}
++		const bool was_known = cache.IsKnownPipeline(key);
+ 		cache.NoteKnownPipeline(key);
+-		cache.NotePipelineCreated(ns);
++		if (!was_known) cache.NotePipelineCreated(ns);
+ 		g_compile_totals.prewarm_ns.fetch_add(ns, std::memory_order_relaxed);
+ 		Common::LockGuard lock(cache.m_mutex);
+ 		if (cache.m_compute_pipelines.contains(id)) {
+diff --git a/src/graphics/host_gpu/renderer/renderContext.cpp b/src/graphics/host_gpu/renderer/renderContext.cpp
+index 836d533a..2b9ac9ac 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.cpp
++++ b/src/graphics/host_gpu/renderer/renderContext.cpp
+@@ -85,14 +85,12 @@ void RenderMutex::BecomeOwner() {
+ 	m_owner_depth  = 0;
+ 	m_owner_locked = false;
+ 	t_owner        = true;
+-	g_asymmetric_gpu_owner = true;
+ 	m_mutex.Unlock();
+ }
+ 
+ void RenderMutex::ResignOwner() {
+ 	EXIT_IF(!t_owner || m_owner_depth != 0);
+ 	m_mutex.Lock();
+-	g_asymmetric_gpu_owner = false;
+ 	t_owner        = false;
+ 	m_owner_exists = false;
+ 	m_mutex.Unlock();
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+index 5fb0f132..470ecc22 100644
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -1194,6 +1194,7 @@ bool ToggleFixedPhysicsStep() {
+ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+ 	// A 120 Hz timer loop that blocks between vblanks; it presents and fires the flip events the
+ 	// guest waits for. Its only spin is the last <= 50 us of a vblank wait (SleepMicro).
++	Common::PlaceCurrentThread(Common::ThreadRole::Host);
+ 	Common::RaiseServiceThreadPriority();
+ 	const auto frequency = Common::Timer::QueryPerformanceFrequency();
+ 	EXIT_IF(frequency == 0);
+diff --git a/src/graphics/presentation/window/lowLatency.cpp b/src/graphics/presentation/window/lowLatency.cpp
+index 1d5c6e8a..5f382497 100644
+--- a/src/graphics/presentation/window/lowLatency.cpp
++++ b/src/graphics/presentation/window/lowLatency.cpp
+@@ -63,6 +63,7 @@ struct State {
+ 	// The frame pacer (Pace): the sleep before each frame starts, set by the presenter.
+ 	std::atomic<int64_t>  pace_sleep_ns {0};
+ 	std::atomic<int64_t>  pace_cap_hold_ns {0};
++	std::atomic<int64_t>  pace_last_cap_hold_ns {0};
+ 	std::atomic<bool>     cp_waiting {false};
+ 	std::atomic<bool>     pace_sleeping {false};
+ 	std::atomic<uint64_t> pace_early_wakes {0};
+@@ -76,6 +77,7 @@ struct State {
+ 	double                pace_period_ns          = 0; // present interval (average)
+ 	double                pace_ns                 = 0;
+ 	double                pace_cap_ewma_ns        = 0;
++	double                pace_cp_q_ewma_ns       = 0;
+ 	int64_t               last_present_call_ns    = 0;
+ 	uint64_t              last_timed_present      = 0;
+ 	int64_t               timing_report_ns        = 0;
+@@ -235,33 +237,60 @@ void Pace(State& s, uint64_t frame, int64_t latency_ns, int64_t now, int64_t cp_
+ 	s.pace_last_present_frame = frame;
+ 	s.pace_last_present_ns    = now;
+ 	if (!consecutive || period <= 0 || period > 200'000'000) {
++		if (GetMode() == Mode::Slack) {
++			// Discontinuity / large stall: drop any sleep immediately so recovery is unimpeded.
++			s.pace_ns = 0.0;
++			s.pace_sleep_ns.store(0, std::memory_order_relaxed);
++			s.pace_last_cap_hold_ns.store(0, std::memory_order_relaxed);
++		}
+ 		return;
+ 	}
+ 	constexpr double alpha = 0.1;
+ 	if (s.pace_period_ns == 0) {
+-		s.pace_period_ns  = static_cast<double>(period);
+-		s.pace_latency_ns = static_cast<double>(latency_ns);
++		s.pace_period_ns   = static_cast<double>(period);
++		s.pace_latency_ns  = static_cast<double>(latency_ns);
+ 		s.pace_cap_ewma_ns = static_cast<double>(cap_hold_ns);
++		s.pace_cp_q_ewma_ns = static_cast<double>(cp_queue_ns);
++	}
++	const bool spike = static_cast<double>(period) > 1.5 * s.pace_period_ns && period > 12'000'000;
++	if (!spike) {
++		s.pace_period_ns += alpha * (static_cast<double>(period) - s.pace_period_ns);
++		s.pace_latency_ns += alpha * (static_cast<double>(latency_ns) - s.pace_latency_ns);
+ 	}
+-	s.pace_period_ns += alpha * (static_cast<double>(period) - s.pace_period_ns);
+-	s.pace_latency_ns += alpha * (static_cast<double>(latency_ns) - s.pace_latency_ns);
+ 	s.pace_cap_ewma_ns += alpha * (static_cast<double>(cap_hold_ns) - s.pace_cap_ewma_ns);
++	const double cp_q_d = static_cast<double>(cp_queue_ns);
++	const double cp_q_a = cp_q_d < s.pace_cp_q_ewma_ns ? 0.4 : 0.08;
++	s.pace_cp_q_ewma_ns += cp_q_a * (cp_q_d - s.pace_cp_q_ewma_ns);
+ 	s.pace_cap_hold_ns.store(static_cast<int64_t>(s.pace_cap_ewma_ns), std::memory_order_relaxed);
++	s.pace_last_cap_hold_ns.store(spike ? 0 : cap_hold_ns, std::memory_order_relaxed);
+ 
+ 	if (GetMode() == Mode::Slack) {
+ 		const uint64_t early      = s.pace_early_wakes.exchange(0, std::memory_order_relaxed);
+ 		const double   cushion_ns = PaceCushionMs() * 1'000'000.0;
+-		const double   slack_ns   = static_cast<double>(cp_queue_ns + cap_hold_ns);
+-		if (early > 0 && s.pace_cap_ewma_ns < 1'000'000.0) {
+-			// Uncapped and CP ran dry while pacing: back off immediately to protect FPS.
+-			s.pace_ns = std::max(0.0, s.pace_ns * 0.85 - 200'000.0);
+-		} else if (s.pace_cap_ewma_ns >= 1'000'000.0 && cap_hold_ns < 500'000) {
+-			// Capped/VSync regime and this frame nearly missed the deadline: back off so FPS stays locked.
+-			s.pace_ns = std::max(0.0, s.pace_ns - 600'000.0);
++		const bool     capped     = s.pace_cap_ewma_ns >= 1'000'000.0;
++		if (spike) {
++			// Frame-time spike (e.g. level/asset streaming): drop pacing sleep immediately so the
++			// pacer never compounds a stutter or blocks recovery.
++			s.pace_ns = 0.0;
++		} else if (early > 0 && !capped) {
++			// Uncapped and CP ran dry while pacing: back off sharply to protect FPS.
++			s.pace_ns = std::max(0.0, s.pace_ns * 0.5 - 300'000.0);
++		} else if (capped && cap_hold_ns < 500'000) {
++			// Capped/VSync regime and this frame nearly missed the deadline: back off sharply so
++			// FPS stays locked through transient load spikes.
++			s.pace_ns = std::max(0.0, s.pace_ns * 0.5 - 500'000.0);
+ 		} else {
+-			const double error = slack_ns - cushion_ns;
+-			const double gain  = error > 0.0 ? 0.06 : 0.25;
+-			s.pace_ns = std::clamp(s.pace_ns + gain * error, 0.0, std::min(0.75 * s.pace_period_ns, 20'000'000.0));
++			// When uncapped, use the conservative lower of instantaneous and smoothed CP queue
++			// depth with at least a 3 ms cushion so spiky scenes keep 100% uncapped FPS. When
++			// firmly capped, allow sleeping up to 85% of a frame period so light scenes (e.g.
++			// guest < 2.2 ms at 112 FPS) can drain the extra FlipQueue frame down to the cushion.
++			const double eff_cp_q   = capped ? cp_q_d : std::min(cp_q_d, s.pace_cp_q_ewma_ns);
++			const double eff_cush   = capped ? cushion_ns : std::max(cushion_ns, 3'000'000.0);
++			const double slack_ns   = eff_cp_q + static_cast<double>(cap_hold_ns);
++			const double error      = std::min(slack_ns - eff_cush, 3'000'000.0);
++			const double gain       = error > 0.0 ? 0.05 : 0.30;
++			const double max_frac   = capped ? 0.85 : 0.75;
++			s.pace_ns = std::clamp(s.pace_ns + gain * error, 0.0, std::min(max_frac * s.pace_period_ns, 20'000'000.0));
+ 		}
+ 		s.pace_sleep_ns.store(static_cast<int64_t>(s.pace_ns), std::memory_order_relaxed);
+ 		return;
+@@ -473,7 +502,10 @@ void EndGuestFrame(uint64_t frame) {
+ 	}
+ 	if (PaceOn(s)) {
+ 		if (const auto pace = s.pace_sleep_ns.load(std::memory_order_relaxed); pace > 0) {
+-			const bool cap_held = s.pace_cap_hold_ns.load(std::memory_order_relaxed) >= 1'000'000;
++			// Require both the EWMA and the most recent frame to be cap-held so a single stutter
++			// frame immediately re-enables the CP-starvation early-wake safety net.
++			const bool cap_held = s.pace_cap_hold_ns.load(std::memory_order_relaxed) >= 1'000'000 &&
++			                      s.pace_last_cap_hold_ns.load(std::memory_order_relaxed) >= 500'000;
+ 			const auto should_wake = [&s, frame, cap_held] {
+ 				if (cap_held) {
+ 					return false;
+diff --git a/tools/u59-preset.json b/tools/u59-preset.json
+index 2ca6227f..d52dd4d6 100644
+--- a/tools/u59-preset.json
++++ b/tools/u59-preset.json
+@@ -105,7 +105,6 @@
+   "KYTY_REBIND_AFTER_JOIN": "1",
+   "KYTY_STENCIL_TARGETS_APART": "1",
+   "KYTY_PAD_STATE_COALESCE": "1",
+-  "KYTY_SUBMIT_WAIT_BEFORE_SIGNAL": "1",
+   "KYTY_BDA_SYNC_PER_SUBMISSION": "1",
+   "KYTY_CP_CPU_ONLY_QUERY": "1",
+   "KYTY_BUFFER_LRU_SKIP": "1",
+-- 
+2.56.1
+

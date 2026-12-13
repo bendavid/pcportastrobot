@@ -1,0 +1,326 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 13 Dec 2026 18:43:31 +0100
+Subject: [PATCH] linux: dual-CCD X3D V-Cache CPU placement
+
+Detects dual-CCD L3 cache groups via /sys/devices/system/cpu/cpu*/cache/index3 and applies Kyty's V-Cache placement on Linux: reserves a V-Cache CCD core for CP, keeps DrawPrep/Recorder/hot threads on the V-Cache CCD, offloads cold threads to the non-V-Cache CCD, and lets guest threads span non-reserved cores.
+---
+ src/common/cpuPlacement.cpp | 206 +++++++++++++++++++++++++++++++-----
+ 1 file changed, 181 insertions(+), 25 deletions(-)
+
+diff --git a/src/common/cpuPlacement.cpp b/src/common/cpuPlacement.cpp
+index 31ea82be..6c6b196a 100644
+--- a/src/common/cpuPlacement.cpp
++++ b/src/common/cpuPlacement.cpp
+@@ -720,6 +720,9 @@ std::vector<CpuSetInfo> ReadCpuSets(uint64_t& affinity) {
+ }
+ 
+ void SetTidAffinity(pid_t tid, uint64_t mask) {
++	if (mask == 0) {
++		return;
++	}
+ 	cpu_set_t set;
+ 	CPU_ZERO(&set);
+ 	for (int cpu = 0; cpu < 64; cpu++) {
+@@ -730,6 +733,64 @@ void SetTidAffinity(pid_t tid, uint64_t mask) {
+ 	(void)sched_setaffinity(tid, sizeof(set), &set);
+ }
+ 
++// Linux: read L3 cache groups from /sys/devices/system/cpu/cpu*/cache/index3/{size,shared_cpu_list}.
++std::vector<L3Cache> ReadL3CachesLinux() {
++	std::vector<L3Cache> caches;
++	for (int cpu = 0; cpu < 64; cpu++) {
++		char path[128];
++		std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index3/size", cpu);
++		auto* size_file = std::fopen(path, "r");
++		if (size_file == nullptr) {
++			continue;
++		}
++		char size_buf[64] {};
++		const bool has_size = std::fgets(size_buf, sizeof(size_buf), size_file) != nullptr;
++		std::fclose(size_file);
++		if (!has_size) {
++			continue;
++		}
++		char*      end   = nullptr;
++		uint64_t   bytes = std::strtoull(size_buf, &end, 10);
++		if (end == size_buf || bytes == 0) {
++			continue;
++		}
++		if (*end == 'K' || *end == 'k') {
++			bytes *= 1024u;
++		} else if (*end == 'M' || *end == 'm') {
++			bytes *= 1024u * 1024u;
++		} else if (*end == 'G' || *end == 'g') {
++			bytes *= 1024u * 1024u * 1024u;
++		}
++		std::snprintf(path, sizeof(path),
++		              "/sys/devices/system/cpu/cpu%d/cache/index3/shared_cpu_list", cpu);
++		auto* list_file = std::fopen(path, "r");
++		if (list_file == nullptr) {
++			continue;
++		}
++		char list_buf[128] {};
++		const bool has_list = std::fgets(list_buf, sizeof(list_buf), list_file) != nullptr;
++		std::fclose(list_file);
++		if (!has_list) {
++			continue;
++		}
++		if (auto* nl = std::strpbrk(list_buf, "\r\n"); nl != nullptr) {
++			*nl = '\0';
++		}
++		bool           valid = false;
++		const uint64_t mask  = ParseLogicalMask(list_buf, &valid);
++		if (!valid || mask == 0) {
++			continue;
++		}
++		caches.push_back({0, mask, bytes});
++	}
++	return caches;
++}
++
++bool AffinityRestrictedLinux(uint64_t initial_mask, const VCacheTopology& topology) {
++	const uint64_t all_l3 = topology.vcache_mask | topology.other_mask;
++	return all_l3 != 0 && (initial_mask & all_l3) != all_l3;
++}
++
+ #endif
+ 
+ struct State {
+@@ -757,8 +818,11 @@ struct State {
+ 	// PlaceCurrentThreadGuest threads (guest pthreads and the guest main thread).
+ 	std::vector<ColdThread> guest;
+ #else
+-	// The CP's and the recorder's thread ids (0: not placed yet).
++	// The CP's and the recorder's thread ids (0: not placed yet), plus hot/cold/guest TID sets.
+ 	std::array<pid_t, static_cast<size_t>(ThreadRole::Count)> tids {};
++	std::unordered_set<pid_t>                                 hot_tids;
++	std::unordered_set<pid_t>                                 cold_tids;
++	std::unordered_set<pid_t>                                 guest_tids;
+ #endif
+ 	// KYTY_VCACHE_PLACEMENT.
+ 	VCacheTopology                        topology;
+@@ -934,15 +998,48 @@ std::vector<uint32_t> GuestIdsLocked(const State& state) {
+ #endif
+ 
+ #if !defined(_WIN32)
++// Mask for a non-reserved thread in Linux V-cache placement mode.
++uint64_t LinuxDefaultGuestMaskLocked(const State& state) {
++	if (!state.layout.vcache) {
++		return state.layout.general_mask;
++	}
++	switch (GetGuestPlacement()) {
++		case GuestPlacement::Hot: return state.layout.general_mask;
++		case GuestPlacement::Cold: return state.layout.cold_mask;
++		case GuestPlacement::All: return state.layout.general_mask | state.layout.cold_mask;
++	}
++	return state.layout.general_mask | state.layout.cold_mask;
++}
++
++uint64_t LinuxMaskForTidLocked(const State& state, pid_t tid) {
++	const auto cp       = state.tids[static_cast<size_t>(ThreadRole::Cp)];
++	const auto recorder = state.tids[static_cast<size_t>(ThreadRole::Recorder)];
++	if (tid == cp && state.layout.reserved && state.layout.cp_mask != 0) {
++		return state.layout.cp_mask;
++	}
++	if (tid == recorder && state.layout.reserved && state.layout.recorder_mask != 0) {
++		return state.layout.recorder_mask;
++	}
++	if (state.layout.vcache) {
++		if (tid == cp || tid == recorder || state.hot_tids.contains(tid)) {
++			return state.layout.general_mask;
++		}
++		if (state.cold_tids.contains(tid)) {
++			return state.layout.cold_mask;
++		}
++		// Guest threads (both explicit guest_tids and native hybrid game/driver threads).
++		return LinuxDefaultGuestMaskLocked(state);
++	}
++	return state.layout.general_mask;
++}
++
+ // Every thread of the process gets its mask: new threads inherit their creator's, so a periodic
+-// pass (StartMonitor) only catches threads the CP or the recorder created and any re-pinning.
++// pass (StartMonitor) catches native game threads and newly spawned threads.
+ void ApplyLinuxAffinitiesLocked(const State& state) {
+-	if (!state.layout.reserved) {
++	if (!state.layout.reserved && !state.layout.vcache) {
+ 		return;
+ 	}
+-	const auto cp       = state.tids[static_cast<size_t>(ThreadRole::Cp)];
+-	const auto recorder = state.tids[static_cast<size_t>(ThreadRole::Recorder)];
+-	auto*      dir      = opendir("/proc/self/task");
++	auto* dir = opendir("/proc/self/task");
+ 	if (dir == nullptr) {
+ 		return;
+ 	}
+@@ -951,13 +1048,7 @@ void ApplyLinuxAffinitiesLocked(const State& state) {
+ 		if (tid <= 0) {
+ 			continue;
+ 		}
+-		if (tid == cp) {
+-			SetTidAffinity(tid, state.layout.cp_mask);
+-		} else if (tid == recorder && state.layout.recorder_mask != 0) {
+-			SetTidAffinity(tid, state.layout.recorder_mask);
+-		} else {
+-			SetTidAffinity(tid, state.layout.general_mask);
+-		}
++		SetTidAffinity(tid, LinuxMaskForTidLocked(state, tid));
+ 	}
+ 	closedir(dir);
+ }
+@@ -1067,9 +1158,7 @@ void ApplyLayoutLocked(State& state, const char* why, bool log = true, bool keep
+ 	}
+ 	state.vcache_applied = state.layout.vcache;
+ #else
+-	// No V-cache placement here (single-L3 parts only so far); CPU affinity stands in for CPU
+-	// sets: the CP (and recorder) on their cores, every other thread of the process on the rest.
+-	state.layout.vcache = false;
++	state.vcache_applied = state.layout.vcache;
+ 	if (!active) {
+ 		return;
+ 	}
+@@ -1116,11 +1205,17 @@ void StartMonitor() {
+ 		}
+ 	}).detach();
+ #else
+-	if (GetCpuReserveMode() == CpuReserveMode::Off) {
++	const bool maintain = GetCpuReserveMode() != CpuReserveMode::Off || [] {
++		auto&           state = GetState();
++		std::lock_guard lock(state.mutex);
++		return state.layout.vcache;
++	}();
++	if (!maintain) {
+ 		return;
+ 	}
+ 	std::thread([] {
+ 		Profiler::SetThreadName("CPU placement monitor");
++		PlaceCurrentThreadCold();
+ 		for (;;) {
+ 			std::this_thread::sleep_for(std::chrono::seconds(2));
+ 			auto&           state = GetState();
+@@ -1148,9 +1243,16 @@ void InitCpuPlacement() {
+ 		state.topology = DetectVCache(ReadL3Caches());
+ 		// KYTY_VCACHE_PLACEMENT=auto stays off when another process's rule is already in effect.
+ 		state.external_rule = !state.external.empty() || AffinityRestricted();
++		state.started       = std::chrono::steady_clock::now();
++		state.settled       = VCacheSettleMs() == 0;
++#else
++		uint64_t initial_affinity = 0;
++		(void)ReadCpuSets(initial_affinity);
++		state.topology      = DetectVCache(ReadL3CachesLinux());
++		state.external_rule = AffinityRestrictedLinux(initial_affinity, state.topology);
++		state.started       = std::chrono::steady_clock::now();
++		state.settled       = true;
+ #endif
+-		state.started = std::chrono::steady_clock::now();
+-		state.settled = VCacheSettleMs() == 0;
+ 		ApplyLayoutLocked(state, "startup");
+ 	}
+ 	StartMonitor();
+@@ -1262,13 +1364,34 @@ void PlaceCurrentThread(ThreadRole role) {
+ 		                role == ThreadRole::Cp ? state.layout.cp_ids : state.layout.recorder_ids);
+ 	}
+ #else
+-	if (role != ThreadRole::Cp && role != ThreadRole::Recorder) {
++	const auto tid = static_cast<pid_t>(gettid());
++	if (role == ThreadRole::Cp || role == ThreadRole::Recorder) {
++		auto&           state = GetState();
++		std::lock_guard lock(state.mutex);
++		state.tids[static_cast<size_t>(role)] = tid;
++		ApplyLinuxAffinitiesLocked(state);
+ 		return;
+ 	}
+-	auto&           state = GetState();
+-	std::lock_guard lock(state.mutex);
+-	state.tids[static_cast<size_t>(role)] = static_cast<pid_t>(gettid());
+-	ApplyLinuxAffinitiesLocked(state);
++	if (role == ThreadRole::Host) {
++		struct LinuxHotRegistration {
++			pid_t tid = static_cast<pid_t>(gettid());
++			LinuxHotRegistration() {
++				auto&           state = GetState();
++				std::lock_guard lock(state.mutex);
++				state.hot_tids.insert(tid);
++				if (state.layout.reserved || state.layout.vcache) {
++					SetTidAffinity(tid, LinuxMaskForTidLocked(state, tid));
++				}
++			}
++			~LinuxHotRegistration() {
++				auto&           state = GetState();
++				std::lock_guard lock(state.mutex);
++				state.hot_tids.erase(tid);
++			}
++		};
++		thread_local LinuxHotRegistration registration;
++		(void)registration;
++	}
+ #endif
+ }
+ 
+@@ -1313,6 +1436,32 @@ struct ColdRegistration {
+ 	DWORD tid   = GetCurrentThreadId();
+ };
+ 
++} // namespace
++#else
++namespace {
++
++struct LinuxRoleRegistration {
++	explicit LinuxRoleRegistration(bool guest_thread): guest(guest_thread) {
++		InitCpuPlacement();
++		auto&           state = GetState();
++		std::lock_guard lock(state.mutex);
++		(guest ? state.guest_tids : state.cold_tids).insert(tid);
++		if (state.layout.reserved || state.layout.vcache) {
++			SetTidAffinity(tid, LinuxMaskForTidLocked(state, tid));
++		}
++	}
++	~LinuxRoleRegistration() {
++		auto&           state = GetState();
++		std::lock_guard lock(state.mutex);
++		(guest ? state.guest_tids : state.cold_tids).erase(tid);
++	}
++	LinuxRoleRegistration(const LinuxRoleRegistration&)            = delete;
++	LinuxRoleRegistration& operator=(const LinuxRoleRegistration&) = delete;
++
++	bool  guest = false;
++	pid_t tid   = static_cast<pid_t>(gettid());
++};
++
+ } // namespace
+ #endif
+ 
+@@ -1320,6 +1469,9 @@ void PlaceCurrentThreadCold() {
+ #if defined(_WIN32)
+ 	thread_local ColdRegistration registration;
+ 	(void)registration;
++#else
++	thread_local LinuxRoleRegistration registration(false);
++	(void)registration;
+ #endif
+ }
+ 
+@@ -1327,6 +1479,9 @@ void PlaceCurrentThreadGuest() {
+ #if defined(_WIN32)
+ 	thread_local ColdRegistration registration(true);
+ 	(void)registration;
++#else
++	thread_local LinuxRoleRegistration registration(true);
++	(void)registration;
+ #endif
+ }
+ 
+@@ -1458,7 +1613,8 @@ uint32_t CurrentLogicalProcessor() {
+ 	GetCurrentProcessorNumberEx(&number);
+ 	return static_cast<uint32_t>(number.Group) * 64u + number.Number;
+ #else
+-	return UINT32_MAX;
++	const int cpu = sched_getcpu();
++	return cpu >= 0 ? static_cast<uint32_t>(cpu) : UINT32_MAX;
+ #endif
+ }
+ 
+-- 
+2.56.1
+

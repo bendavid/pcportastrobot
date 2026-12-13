@@ -1,0 +1,2098 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 13 Dec 2026 18:43:31 +0100
+Subject: [PATCH] linux: shader recompiler wave32 lane-local V_MOVRELS and BVH
+ codegen
+
+Adds Wave32 VOPD and lane-local uniform load optimizations, branchless loads, short f32 helpers, lane-mask folding, CFG exit cloning, aligned BVH loads, structural V_MOVRELS_B32 index matching with uniform-slice tree collapse, and multi-sweep KnownZeros/ValueSet constant propagation.
+---
+ .../shader/recompiler/CodegenFingerprint.cpp  |   2 +
+ .../shader/recompiler/CodegenOptions.cpp      |   9 +
+ .../shader/recompiler/CodegenOptions.h        |   5 +
+ .../recompiler/backend/spirv/SpirvEmitter.cpp |  25 +-
+ .../backend/spirv/spirvEmitterInternal.h      |   6 +
+ .../backend/spirv/spirvEmitterMemory.cpp      |  19 +-
+ .../spirv/spirvEmitterMemoryHelpers.cpp       |  26 +-
+ .../backend/spirv/spirvEmitterModule.cpp      |  68 +-
+ .../backend/spirv/spirvEmitterProgram.cpp     |  77 +-
+ .../backend/spirv/spirvEmitterRayTracing.cpp  |  78 +-
+ .../frontend/translate/LaneLocal.cpp          | 712 ++++++++++++++++--
+ .../frontend/translate/Translate.cpp          |  36 +-
+ .../recompiler/frontend/translate/Translate.h |   2 +-
+ src/graphics/shader/recompiler/ir/Program.cpp |   5 +-
+ .../shader/recompiler/ir/ProgramClone.cpp     |   2 +-
+ .../shader/recompiler/ir/ProgramCodec.cpp     |   7 +-
+ src/graphics/shader/recompiler/ir/ShaderIR.h  |  58 +-
+ .../recompiler/ir/passes/BindingLayout.cpp    |  26 +-
+ .../ir/passes/ConstantPropagation.cpp         |  64 +-
+ .../shader/recompiler/ir/passes/SrtWalker.cpp |   6 +-
+ tests/LaneLocalTests.cpp                      |  27 +-
+ 21 files changed, 1118 insertions(+), 142 deletions(-)
+
+diff --git a/src/graphics/shader/recompiler/CodegenFingerprint.cpp b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
+index 146178c9..4b753f30 100644
+--- a/src/graphics/shader/recompiler/CodegenFingerprint.cpp
++++ b/src/graphics/shader/recompiler/CodegenFingerprint.cpp
+@@ -147,7 +147,9 @@ std::vector<uint8_t> CodegenFingerprint() {
+ 	if (options.lane_local) {
+ 		b.Text("lane_local");
+ 		b.U8(GetHostComputeSubgroups32() ? 1u : 0u);
++		b.U8(GetHostWave32Control() ? 1u : 0u);
+ 	}
++	b.Text("ro_buffers_rt_opt_v1");
+ 
+ 	// Host device state the emitter reads (set once by the device layer).
+ 	const auto float_controls = Spirv::GetHostFloatControls();
+diff --git a/src/graphics/shader/recompiler/CodegenOptions.cpp b/src/graphics/shader/recompiler/CodegenOptions.cpp
+index 108f29e9..ece1c9d3 100644
+--- a/src/graphics/shader/recompiler/CodegenOptions.cpp
++++ b/src/graphics/shader/recompiler/CodegenOptions.cpp
+@@ -159,6 +159,7 @@ CodegenOptions& Storage() {
+ 
+ namespace {
+ std::atomic<bool> g_host_compute_subgroups_32 {false};
++std::atomic<bool> g_host_wave32_control {false};
+ } // namespace
+ 
+ void SetHostComputeSubgroups32(bool fixed_32) {
+@@ -169,6 +170,14 @@ bool GetHostComputeSubgroups32() {
+ 	return g_host_compute_subgroups_32.load(std::memory_order_relaxed);
+ }
+ 
++void SetHostWave32Control(bool wave32_control) {
++	g_host_wave32_control.store(wave32_control, std::memory_order_relaxed);
++}
++
++bool GetHostWave32Control() {
++	return g_host_wave32_control.load(std::memory_order_relaxed);
++}
++
+ namespace {
+ std::atomic<bool> g_host_uniform_buffer_robust {false};
+ } // namespace
+diff --git a/src/graphics/shader/recompiler/CodegenOptions.h b/src/graphics/shader/recompiler/CodegenOptions.h
+index 491c9109..d8cfac86 100644
+--- a/src/graphics/shader/recompiler/CodegenOptions.h
++++ b/src/graphics/shader/recompiler/CodegenOptions.h
+@@ -423,6 +423,11 @@ inline constexpr uint32_t LoopGuardHashGdsFromEnd = RtNodeStatsGdsFromEnd + RtNo
+ // it once; false until then, which keeps lane-local programs off).
+ void               SetHostComputeSubgroups32(bool fixed_32);
+ [[nodiscard]] bool GetHostComputeSubgroups32();
++// True on GPUs that support native wave64 AND can require wave32 subgroups per pipeline (e.g.
++// AMD RDNA3, where wave32 unlocks VOPD dual-issue and halves VGPR pressure for proven lane-local
++// wave64 shaders).
++void               SetHostWave32Control(bool wave32_control);
++[[nodiscard]] bool GetHostWave32Control();
+ // KYTY_UNIFORM_BUFFERS needs a device that reads 0 for a uniform dword past the bound range
+ // (Spirv::HostBufferRobustness::uniform_dword_loads_return_zero, mirrored here by
+ // Spirv::SetHostBufferRobustness for IR::UniformBufferResources).
+diff --git a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
+index 75a6cb82..299cb6d9 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/SpirvEmitter.cpp
+@@ -64,14 +64,31 @@ void ValidateNativeProgram(const IR::Program& program, bool lds_storage) {
+ 	};
+ 	{
+ 		auto uniform = IR::UniformBufferResources(program);
+-		std::vector<uint32_t> storage;
++		std::vector<uint32_t> rw_storage;
++		std::vector<uint32_t> ro_storage;
+ 		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+ 			if (!std::ranges::binary_search(uniform, i)) {
+-				storage.push_back(i);
++				if (program.info.buffers[i].written || program.info.buffers[i].atomic) {
++					rw_storage.push_back(i);
++				} else {
++					ro_storage.push_back(i);
++				}
+ 			}
+ 		}
+-		if (!storage.empty()) {
+-			Expect(Kind::Buffers, std::move(storage));
++		if (!rw_storage.empty() && !ro_storage.empty() && GetCodegenOptions().readonly_buffers) {
++			Expect(Kind::Buffers, std::move(rw_storage));
++			Expect(Kind::ReadOnlyBuffers, std::move(ro_storage));
++		} else {
++			std::vector<uint32_t> storage;
++			storage.reserve(rw_storage.size() + ro_storage.size());
++			for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
++				if (!std::ranges::binary_search(uniform, i)) {
++					storage.push_back(i);
++				}
++			}
++			if (!storage.empty()) {
++				Expect(Kind::Buffers, std::move(storage));
++			}
+ 		}
+ 		if (!uniform.empty()) {
+ 			Expect(Kind::UniformBuffers, std::move(uniform));
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+index 03662927..713eecaa 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h
+@@ -152,12 +152,18 @@ struct EmitterState {
+ 	uint32_t                                         storage_buffer_u8_variable = 0;
+ 	uint32_t                                         storage_buffer_u16_variable = 0;
+ 	uint32_t                                         storage_buffer_u64_variable = 0;
++	// Separated read-only storage buffers (DescriptorBindingKind::ReadOnlyBuffers, always NonWritable
++	// unless coherent_buffers) so mixed RW+RO shaders keep SMEM scalar loads and L1 RO caching.
++	uint32_t                                         ro_storage_buffer_variable     = 0;
++	uint32_t                                         ro_storage_buffer_u8_variable  = 0;
++	uint32_t                                         ro_storage_buffer_u16_variable = 0;
+ 	std::array<uint32_t, IR::ShaderInfo::MaxBuffers> memory_byte_offsets {};
+ 	uint32_t                                         bda_pagetable_variable  = 0;
+ 	uint32_t                                         fault_buffer_variable   = 0;
+ 	uint32_t                                         bda_pointer_function    = 0;
+ 	// KYTY_RT_FUNCTION: the module's one software BVH node test function (DefineBvhNodeTestFunction).
+ 	uint32_t                                         bvh_node_test_function  = 0;
++	uint32_t                                         bvh_exact_div_function  = 0;
+ 	uint32_t                                         gds_variable            = 0;
+ 	uint32_t                                         gds_length              = 0;
+ 	uint32_t                                         push_constant_variable  = 0;
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+index aee35e6b..4abdf26c 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemory.cpp
+@@ -81,9 +81,13 @@ BufferAddress CalculateBufferAddress(EmitterState& state, uint32_t index, uint32
+ 
+ uint32_t BufferLane(EmitterState& state) {
+ 	// ADD_TID: the guest lane. A lane-local wave64 program's subgroup is half a wave (KYTY_LANE_LOCAL):
+-	// the lane is the invocation's index in its group modulo 64.
+-	const auto id = state.lane_count == 1 && state.program.lane_local ? EmitLocalInvocationIndex(state)
+-	                                                                 : EmitSubgroupLocalInvocationId(state);
++	// the lane is the invocation's index in its group modulo 64 (compute/mesh only; pixel/vertex
++	// have no LocalInvocationIndex and use SubgroupLocalInvocationId).
++	const bool has_local_index =
++	    state.program.stage == ShaderType::Compute || state.program.stage == ShaderType::Mesh;
++	const auto id = state.lane_count == 1 && state.program.lane_local && has_local_index
++	                    ? EmitLocalInvocationIndex(state)
++	                    : EmitSubgroupLocalInvocationId(state);
+ 	return Binary(state, spv::OpBitwiseAnd, TypeU32(state), id, ConstantU32(state, 63));
+ }
+ 
+@@ -270,7 +274,14 @@ uint32_t LoadBda(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint3
+ 
+ uint32_t ByteAddress(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem) {
+ 	if (mem.kind == IR::ResourceKind::Buffer) {
+-		(void)ResourceForDescriptor(ctx.state, IR::DescriptorBindingKind::Buffers, mem.resource);
++		const auto kind =
++		    (ctx.state.ro_storage_buffer_variable != 0 &&
++		     mem.resource < ctx.state.program.info.buffers.size() &&
++		     !ctx.state.program.info.buffers[mem.resource].written &&
++		     !ctx.state.program.info.buffers[mem.resource].atomic)
++		        ? IR::DescriptorBindingKind::ReadOnlyBuffers
++		        : IR::DescriptorBindingKind::Buffers;
++		(void)ResourceForDescriptor(ctx.state, kind, mem.resource);
+ 		// Shader-data byte offsets are per tracked buffer (memory_offset_count == buffers).
+ 		const auto prefix = ctx.state.memory_byte_offsets[mem.resource];
+ 		const auto address = Binary(ctx.state, spv::OpIAdd, TypeU32(ctx.state),
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
+index b494aa0e..9325a4a2 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterMemoryHelpers.cpp
+@@ -180,12 +180,18 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
+                                                          const IR::MemoryInfo& mem,
+                                                          uint32_t variable,
+                                                          uint32_t pointer_type) {
++	const auto kind =
++	    (state.ro_storage_buffer_variable != 0 &&
++	     mem.resource < state.program.info.buffers.size() &&
++	     !state.program.info.buffers[mem.resource].written &&
++	     !state.program.info.buffers[mem.resource].atomic)
++	        ? IR::DescriptorBindingKind::ReadOnlyBuffers
++	        : IR::DescriptorBindingKind::Buffers;
+ 	if (variable == 0) {
+-		ExitDescriptorBindingFailure(state, IR::DescriptorBindingKind::Buffers, mem.resource,
++		ExitDescriptorBindingFailure(state, kind, mem.resource,
+ 		                             "storage buffer descriptor array was not emitted");
+ 	}
+-	const auto array_index =
+-	    ResourceForDescriptor(state, IR::DescriptorBindingKind::Buffers, mem.resource);
++	const auto array_index = ResourceForDescriptor(state, kind, mem.resource);
+ 	MemoryResourceAccess access {
+ 	    .kind = mem.kind,
+ 	    .memory_access = mem.coherent ? spv::MemoryAccessVolatileMask : spv::MemoryAccessMaskNone};
+@@ -237,9 +243,17 @@ MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::
+ 		case IR::ResourceKind::Buffer: {
+ 			const auto bits = mem.kind == IR::ResourceKind::Buffer
+ 			                      ? StorageBufferElementBits(state.program, mem) : 32u;
+-			const auto variable = bits == 8u ? state.storage_buffer_u8_variable
+-			                      : bits == 16u ? state.storage_buffer_u16_variable
+-			                                    : state.storage_buffer_variable;
++			const bool ro = state.ro_storage_buffer_variable != 0 &&
++			                mem.resource < state.program.info.buffers.size() &&
++			                !state.program.info.buffers[mem.resource].written &&
++			                !state.program.info.buffers[mem.resource].atomic;
++			const auto variable =
++			    ro ? (bits == 8u ? state.ro_storage_buffer_u8_variable
++			          : bits == 16u ? state.ro_storage_buffer_u16_variable
++			                        : state.ro_storage_buffer_variable)
++			       : (bits == 8u ? state.storage_buffer_u8_variable
++			          : bits == 16u ? state.storage_buffer_u16_variable
++			                        : state.storage_buffer_variable);
+ 			access = PrepareStorageBufferResourceAccess(
+ 			    state, mem, variable, TypeStorageBufferPointer(state, bits));
+ 			access.element_bits = bits;
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+index 633b5cdc..21e3ed75 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterModule.cpp
+@@ -318,6 +318,36 @@ void DefineDescriptors(EmitterState& state) {
+ 				}
+ 				break;
+ 			}
++			case IR::DescriptorBindingKind::ReadOnlyBuffers: {
++				state.ro_storage_buffer_variable =
++				    Define(ArrayType(StorageBufferType(state)), "ro_buffers");
++				if (state.requirements.buffer_u8) {
++					state.ro_storage_buffer_u8_variable =
++					    Define(ArrayType(StorageBufferType(state, 8)), "ro_buffers_u8");
++				}
++				if (state.requirements.buffer_u16) {
++					state.ro_storage_buffer_u16_variable =
++					    Define(ArrayType(StorageBufferType(state, 16)), "ro_buffers_u16");
++				}
++				const bool read_only =
++				    GetCodegenOptions().readonly_buffers && !state.requirements.coherent_buffers;
++				for (const auto variable:
++				     {state.ro_storage_buffer_variable, state.ro_storage_buffer_u8_variable,
++				      state.ro_storage_buffer_u16_variable}) {
++					if (variable == 0) continue;
++					if (state.ro_storage_buffer_u8_variable != 0 ||
++					    state.ro_storage_buffer_u16_variable != 0) {
++						state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationAliased);
++					}
++					if (read_only) {
++						state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationNonWritable);
++					}
++					if (state.requirements.coherent_buffers) {
++						state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationCoherent);
++					}
++				}
++				break;
++			}
+ 			case IR::DescriptorBindingKind::UniformBuffers: {
+ 				// std430-style dword array (uniformBufferStandardLayout) of the whole binding range.
+ 				const auto array = state.builder.DecoratedType(
+@@ -333,6 +363,10 @@ void DefineDescriptors(EmitterState& state) {
+ 			}
+ 			case IR::DescriptorBindingKind::BdaPagetable:
+ 				state.bda_pagetable_variable = Define(StorageBufferType(state, 64), "bda_pagetable");
++				state.builder.AddAnnotation(spv::OpDecorate, state.bda_pagetable_variable,
++				                            spv::DecorationNonWritable);
++				state.builder.AddAnnotation(spv::OpDecorate, state.bda_pagetable_variable,
++				                            spv::DecorationRestrict);
+ 				break;
+ 			case IR::DescriptorBindingKind::FaultBuffer:
+ 				state.fault_buffer_variable = Define(StorageBufferType(state), "fault_buffer");
+@@ -340,12 +374,20 @@ void DefineDescriptors(EmitterState& state) {
+ 			case IR::DescriptorBindingKind::ShaderData:
+ 				state.shader_data_storage_variable =
+ 				    Define(StorageBufferType(state), "shader_data");
++				state.builder.AddAnnotation(spv::OpDecorate, state.shader_data_storage_variable,
++				                            spv::DecorationNonWritable);
++				state.builder.AddAnnotation(spv::OpDecorate, state.shader_data_storage_variable,
++				                            spv::DecorationRestrict);
+ 				break;
+ 			case IR::DescriptorBindingKind::MipStats:
+ 				state.mip_stats_variable = Define(StorageBufferType(state), "mip_stats");
+ 				break;
+ 			case IR::DescriptorBindingKind::FlattenedSrt:
+ 				state.flattened_srt_variable = Define(StorageBufferType(state), "flattened_srt");
++				state.builder.AddAnnotation(spv::OpDecorate, state.flattened_srt_variable,
++				                            spv::DecorationNonWritable);
++				state.builder.AddAnnotation(spv::OpDecorate, state.flattened_srt_variable,
++				                            spv::DecorationRestrict);
+ 				break;
+ 			case IR::DescriptorBindingKind::Samplers:
+ 				state.sampler_variable = Define(ArrayType(state.builder.Type(spv::OpTypeSampler)),
+@@ -370,9 +412,25 @@ void DefineDescriptors(EmitterState& state) {
+ 				        IR::ImageResourceClass::None);
+ 				const auto& image = state.program.info.images.at(binding.resources.front());
+ 				const auto  name  = "image_" + std::to_string(static_cast<uint32_t>(binding.kind));
+-				state.image_variables[IR::ImageBindingIndex(binding.kind)] =
+-				    Define(ArrayType(ImageType(state, image)), name.c_str(),
+-				           spv::StorageClassUniformConstant);
++				const auto  image_var = Define(ArrayType(ImageType(state, image)), name.c_str(),
++				                               spv::StorageClassUniformConstant);
++				state.image_variables[IR::ImageBindingIndex(binding.kind)] = image_var;
++				if (IR::ImageBindingResourceClass(binding.kind) == IR::ImageResourceClass::Storage) {
++					bool any_read    = false;
++					bool any_written = false;
++					for (const auto res_idx: binding.resources) {
++						const auto& res = state.program.info.images.at(res_idx);
++						any_read    |= res.read || res.atomic || res.atomic64;
++						any_written |= res.written || res.atomic || res.atomic64;
++					}
++					if (!any_written) {
++						state.builder.AddAnnotation(spv::OpDecorate, image_var,
++						                            spv::DecorationNonWritable);
++					} else if (!any_read) {
++						state.builder.AddAnnotation(spv::OpDecorate, image_var,
++						                            spv::DecorationNonReadable);
++					}
++				}
+ 				if (image.dimension == ImageDimension::Dim1D ||
+ 				    image.dimension == ImageDimension::Dim1DArray) {
+ 					state.builder.RequireCapability(image.resource_class ==
+@@ -586,7 +644,9 @@ void DefineInputs(EmitterState& state) {
+ 		    })) {
+ 			add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
+ 		}
+-	} else if (state.program.lane_local || state.split_wave) {
++	} else if ((state.program.lane_local &&
++	            (state.program.stage == ShaderType::Compute || state.program.stage == ShaderType::Mesh)) ||
++	           state.split_wave) {
+ 		// KYTY_LANE_LOCAL: the guest lane of ADD_TID buffers (BufferLane). KYTY_WAVE64_WARPS: the
+ 		// guest lane (EmitSubgroupLocalInvocationId) and the exchange slot.
+ 		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
+index a7a963cb..88e17d22 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterProgram.cpp
+@@ -537,6 +537,28 @@ constexpr size_t MinIndexedSelects = 16;
+ // array element: several chains on one index).
+ constexpr size_t MinGroupedSelects = 4;
+ 
++// Matches structurally identical M0 index expressions across separate V_MOVRELS chains
++// (Control.cpp emits a fresh BitwiseAnd32(m0, 0xff) for each V_MOVRELS_B32).
++bool SameIndexedSelectIndex(IR::Value a, IR::Value b) {
++	a = a.Resolve();
++	b = b.Resolve();
++	if (a == b) {
++		return true;
++	}
++	const auto* ia = a.TryInstruction();
++	const auto* ib = b.TryInstruction();
++	if (ia == nullptr || ib == nullptr ||
++	    ia->GetOpcode() != IR::ValueOpcode::BitwiseAnd32 ||
++	    ib->GetOpcode() != IR::ValueOpcode::BitwiseAnd32) {
++		return false;
++	}
++	const auto a0 = ia->Arg(0).Resolve();
++	const auto a1 = ia->Arg(1).Resolve();
++	const auto b0 = ib->Arg(0).Resolve();
++	const auto b1 = ib->Arg(1).Resolve();
++	return (a0 == b0 && a1 == b1) || (a0 == b1 && a1 == b0);
++}
++
+ // The values a chain from `head` (with its inner links `members`) selects among, and its fallback.
+ void ForEachIndexedSelectValue(const IR::Inst& head, std::span<const IR::Inst* const> members,
+                                auto&& fn) {
+@@ -601,7 +623,7 @@ void GroupIndexedSelects(EmitterState&
+ 				const auto*       head = heads[later];
+ 				IndexedSelectLink link;
+ 				IndexedSelectLinkOf(*head, link);
+-				if (grouped.contains(head) || !(link.index == leader_link.index)) continue;
++				if (grouped.contains(head) || !SameIndexedSelectIndex(link.index, leader_link.index)) continue;
+ 				const auto list      = members(head);
+ 				bool       available = true;
+ 				ForEachIndexedSelectValue(*head, list, [&](IR::Value value) {
+@@ -705,8 +727,35 @@ std::vector<uint32_t> EmitIndexedSelectTree(EmitterState& state, uint32_t select
+                                             const std::vector<std::vector<uint32_t>>& values,
+                                             std::span<const uint32_t>              fallbacks,
+                                             size_t first, size_t count) {
+-	const size_t          leaf_entries = values.size() > 1u ? 1u : 2u;
++	constexpr size_t      leaf_entries = 2u;
+ 	std::vector<uint32_t> results(values.size());
++	const auto            slice_uniform = [&](size_t start, size_t len) {
++		for (size_t chain = 0; chain < values.size(); chain++) {
++			const uint32_t v0 = values[chain][start];
++			for (size_t entry = start + 1u; entry < start + len; entry++) {
++				if (values[chain][entry] != v0) {
++					return false;
++				}
++			}
++		}
++		return true;
++	};
++	if (count >= 2u && count <= 8u && slice_uniform(first, count)) {
++		uint32_t match = Binary(state, spv::OpIEqual, TypeBool(state), selector,
++		                        ConstantU32(state, constants[first]));
++		for (size_t entry = first + 1u; entry < first + count; entry++) {
++			const auto eq = Binary(state, spv::OpIEqual, TypeBool(state), selector,
++			                       ConstantU32(state, constants[entry]));
++			match = Binary(state, spv::OpLogicalOr, TypeBool(state), match, eq);
++		}
++		for (size_t chain = 0; chain < values.size(); chain++) {
++			results[chain] = values[chain][first] != fallbacks[chain]
++			                     ? Select(state, TypeU32(state), match, values[chain][first],
++			                              fallbacks[chain])
++			                     : fallbacks[chain];
++		}
++		return results;
++	}
+ 	if (count <= leaf_entries) {
+ 		for (size_t chain = 0; chain < values.size(); chain++) {
+ 			results[chain] = fallbacks[chain];
+@@ -723,7 +772,29 @@ std::vector<uint32_t> EmitIndexedSelectTree(EmitterState& state, uint32_t select
+ 		}
+ 		return results;
+ 	}
+-	const auto middle      = first + count / 2u;
++	size_t middle = first + count / 2u;
++	// If a trailing slice of 3..8 entries is uniform across all chains, split right before it
++	// so the whole uniform tail collapses with zero extra branches.
++	if (count <= 16u) {
++		size_t tail = first + count - 1u;
++		while (tail > first) {
++			bool same = true;
++			for (size_t chain = 0; chain < values.size(); chain++) {
++				if (values[chain][tail - 1u] != values[chain][first + count - 1u]) {
++					same = false;
++					break;
++				}
++			}
++			if (!same) {
++				break;
++			}
++			tail--;
++		}
++		const size_t tail_len = first + count - tail;
++		if (tail > first && tail_len >= 3u && tail_len <= 8u) {
++			middle = tail;
++		}
++	}
+ 	const auto lower       = Binary(state, spv::OpULessThan, TypeBool(state), selector,
+ 	                                ConstantU32(state, constants[middle]));
+ 	const auto low_label   = state.builder.AllocateId();
+diff --git a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterRayTracing.cpp b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterRayTracing.cpp
+index a8ecb6be..b09a0bec 100644
+--- a/src/graphics/shader/recompiler/backend/spirv/spirvEmitterRayTracing.cpp
++++ b/src/graphics/shader/recompiler/backend/spirv/spirvEmitterRayTracing.cpp
+@@ -42,6 +42,7 @@ public:
+ 	      inverse(operands.inverse) {}
+ 
+ 	uint32_t NodeTest();
++	uint32_t EmitExactDivBody(uint32_t x_f32, uint32_t y_f32) { return ExactDivBody(x_f32, y_f32); }
+ 
+ private:
+ 	uint32_t F32() { return TypeF32(s); }
+@@ -71,25 +72,27 @@ private:
+ 	uint32_t ToF32(uint32_t bits) { return Op1(spv::OpBitcast, F32(), bits); }
+ 	uint32_t ToU32(uint32_t value) { return Op1(spv::OpBitcast, U32(), value); }
+ 
+-	// Separately rounded f32 arithmetic: the host compiler must not fuse these.
++	// Allow FMA contraction (v_fma_f32) in BVH slab and triangle math (matching RDNA2 RT hardware).
+ 	uint32_t FArith(spv::Op op, uint32_t a, uint32_t b) {
+-		const auto result = Op(op, F32(), a, b);
+-		s.builder.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
+-		return result;
++		return Op(op, F32(), a, b);
+ 	}
+ 	uint32_t FAdd(uint32_t a, uint32_t b) { return FArith(spv::OpFAdd, a, b); }
+ 	uint32_t FSub(uint32_t a, uint32_t b) { return FArith(spv::OpFSub, a, b); }
+ 	uint32_t FMul(uint32_t a, uint32_t b) { return FArith(spv::OpFMul, a, b); }
+ 	uint32_t IsNan(uint32_t a) { return Op1(spv::OpIsNan, Bool(), a); }
+-	// IEEE maxNum/minNum: a NaN operand is ignored; a tie returns the second operand. Explicit
+-	// compares and selects rather than GLSL NMax/NMin: those were no faster here, and under a
+-	// flushing float mode the driver may treat a denormal against a zero differently from the
+-	// compares around it (see EmitFastMinMaxF32).
++	// NaN-ignoring max/min: native single-instruction NMax/NMin (folds into v_max3/v_min3 on RDNA3)
++	// when KYTY_NATIVE_FMINMAX is on.
+ 	uint32_t MaxNum(uint32_t a, uint32_t b) {
++		if (GetCodegenOptions().fast_float_min_max) {
++			return EmitGlsl<GLSLstd450NMax, IR::Type::F32>(s, a, b);
++		}
+ 		const auto take_a = Or(IsNan(b), Op(spv::OpFOrdGreaterThan, Bool(), a, b));
+ 		return Sel(F32(), IsNan(a), b, Sel(F32(), take_a, a, b));
+ 	}
+ 	uint32_t MinNum(uint32_t a, uint32_t b) {
++		if (GetCodegenOptions().fast_float_min_max) {
++			return EmitGlsl<GLSLstd450NMin, IR::Type::F32>(s, a, b);
++		}
+ 		const auto take_a = Or(IsNan(b), Op(spv::OpFOrdLessThan, Bool(), a, b));
+ 		return Sel(F32(), IsNan(a), b, Sel(F32(), take_a, a, b));
+ 	}
+@@ -145,6 +148,7 @@ private:
+ 
+ 	std::array<uint32_t, 16> LoadBlock(uint32_t device);
+ 	uint32_t                 ExactDiv(uint32_t x, uint32_t y);
++	uint32_t                 ExactDivBody(uint32_t x, uint32_t y);
+ 	uint32_t BoxResult(const std::array<uint32_t, 4>& children, const std::array<Vec3, 4>& lo,
+ 	                   const std::array<Vec3, 4>& hi);
+ 	uint32_t Box16(uint32_t address);
+@@ -190,12 +194,10 @@ std::array<uint32_t, 16> BvhLowering::LoadBlock(uint32_t device) {
+ 		return result;
+ 	};
+ 	const auto               block = EmitValueOrDefaultIfCondition(s, present, array, zero, [&]() {
+-		// Buffer cache buffers start on guest pages, so a node keeps its 16-byte alignment in
+-		// device memory wherever the device aligns storage buffers to 16 bytes or more; 16-byte
+-		// loads are about 4x faster than 4-byte ones. The 4-byte path keeps any mapping correct.
+-		const auto aligned =
+-		    Op(spv::OpIEqual, Bool(), Op(spv::OpBitwiseAnd, U64(), device, Cu64(15u)), Cu64(0u));
+-		return IfElse(aligned, array, [&]() { return load(16u); }, [&]() { return load(4u); });
++		// Buffer cache BDA buffers are allocated with >=16-byte alignment on guest page boundaries
++		// (streamBuffer.cpp), and BVH nodes are 64-byte aligned, so device addresses are always
++		// 16-byte aligned; emit straight 128-bit loads without a runtime alignment branch.
++		return load(16u);
+ 	});
+ 	std::array<uint32_t, 16> dwords {};
+ 	for (uint32_t index = 0; index < 16u; index++) {
+@@ -208,10 +210,20 @@ std::array<uint32_t, 16> BvhLowering::LoadBlock(uint32_t device) {
+ }
+ 
+ // Correctly rounded f32 x / y (IEEE round-to-nearest-even), computed exactly with integers so the
+-// result does not depend on the host's division precision. Denormal inputs count as zero and
+-// denormal results flush to signed zero when the module flushes f32 denormals, as the float
+-// operations around it do.
++// result does not depend on the host's division precision. Calls the DontInline module helper when
++// emitted so Triangle() does not inline three 64-bit integer divisions into the hot path.
+ uint32_t BvhLowering::ExactDiv(uint32_t x_f32, uint32_t y_f32) {
++	if (s.bvh_exact_div_function != 0) {
++		const uint32_t args[2] = {x_f32, y_f32};
++		const auto     result  = s.builder.AllocateId();
++		s.builder.AddFunction(spv::OpFunctionCall, F32(), result, s.bvh_exact_div_function,
++		                      std::span<const uint32_t>(args, 2));
++		return result;
++	}
++	return ExactDivBody(x_f32, y_f32);
++}
++
++uint32_t BvhLowering::ExactDivBody(uint32_t x_f32, uint32_t y_f32) {
+ 	const auto x = ToU32(x_f32);
+ 	const auto y = ToU32(y_f32);
+ 	const auto sign =
+@@ -688,12 +700,36 @@ bool HasSoftwareBvh(const EmitterState& state) {
+ void DefineBvhNodeTestFunction(EmitterState& state) {
+ 	const auto& options = GetCodegenOptions();
+ 	const auto  mode    = RtFunctionMode();
+-	if (mode == 0 || !options.rt_software || !state.program.info.uses_dma ||
+-	    !HasSoftwareBvh(state)) {
++	if (!options.rt_software || !state.program.info.uses_dma || !HasSoftwareBvh(state)) {
++		return;
++	}
++	const auto u32 = TypeU32(state);
++	const auto f32 = TypeF32(state);
++	// Out-of-line DontInline ExactDiv helper so Triangle()'s rare fallback arm never bloats the
++	// hot BVH traversal loop with three inline 64-bit integer divisions.
++	{
++		const uint32_t div_params[2] = {f32, f32};
++		const auto     div_fn_type   = state.builder.Type(spv::OpTypeFunction, f32,
++		                                                  std::span<const uint32_t>(div_params, 2));
++		state.bvh_exact_div_function = state.builder.AllocateId();
++		state.builder.AddName(state.bvh_exact_div_function, "bvh_exact_div");
++		state.builder.AddFunction(spv::OpFunction, f32, state.bvh_exact_div_function,
++		                          spv::FunctionControlDontInlineMask, div_fn_type);
++		const auto px = state.builder.AllocateId();
++		const auto py = state.builder.AllocateId();
++		state.builder.AddFunction(spv::OpFunctionParameter, f32, px);
++		state.builder.AddFunction(spv::OpFunctionParameter, f32, py);
++		EmitLabel(state, state.builder.AllocateId());
++		ValueEmitContext div_ctx(state);
++		BvhOperands      empty {};
++		BvhLowering      div_lowering(div_ctx, empty);
++		const auto       quotient = div_lowering.EmitExactDivBody(px, py);
++		state.builder.AddFunction(spv::OpReturnValue, quotient);
++		state.builder.AddFunction(spv::OpFunctionEnd);
++	}
++	if (mode == 0) {
+ 		return;
+ 	}
+-	const auto u32    = TypeU32(state);
+-	const auto f32    = TypeF32(state);
+ 	const auto result = TypeU32Vector(state, 4);
+ 	// tsharp[4], node_lo, node_hi, extent, origin[3], direction[3], inverse[3]
+ 	std::vector<uint32_t> parameter_types(6u, u32);
+diff --git a/src/graphics/shader/recompiler/frontend/translate/LaneLocal.cpp b/src/graphics/shader/recompiler/frontend/translate/LaneLocal.cpp
+index eb4b26bd..2a50e03a 100644
+--- a/src/graphics/shader/recompiler/frontend/translate/LaneLocal.cpp
++++ b/src/graphics/shader/recompiler/frontend/translate/LaneLocal.cpp
+@@ -236,15 +236,27 @@ bool SaveExec(Opcode opcode) {
+ 	}
+ }
+ 
++// 64-bit bitwise mask operations that set SCC to (result != 0).
++bool SetsSccFromMask64(Opcode opcode) {
++	switch (opcode) {
++		case Opcode::S_AND_B64:
++		case Opcode::S_ANDN2_B64:
++		case Opcode::S_OR_B64:
++		case Opcode::S_ORN2_B64:
++		case Opcode::S_XOR_B64:
++		case Opcode::S_WQM_B64:
++		case Opcode::S_AND_SAVEEXEC_B64:
++		case Opcode::S_ANDN1_SAVEEXEC_B64:
++		case Opcode::S_ORN2_SAVEEXEC_B64: return true;
++		default: return false;
++	}
++}
++
+ // Instructions that read or write other lanes, or depend on the wave's layout: never lane-local here.
+-const char* RefusedOpcode(const Instruction& inst) {
++const char* RefusedOpcode(const Instruction& inst, ShaderType stage) {
+ 	switch (inst.opcode) {
+-		case Opcode::V_READLANE_B32: return "V_READLANE";
+-		case Opcode::V_WRITELANE_B32: return "V_WRITELANE";
+ 		case Opcode::V_MBCNT_LO_U32_B32:
+ 		case Opcode::V_MBCNT_HI_U32_B32: return "V_MBCNT";
+-		case Opcode::V_MOVRELD_B32:
+-		case Opcode::V_MOVRELS_B32: return "V_MOVREL";
+ 		case Opcode::S_QUADMASK_B64:
+ 		case Opcode::S_BITREPLICATE_B64_B32: return "lane-mask layout";
+ 		case Opcode::S_GETPC_B64:
+@@ -252,6 +264,9 @@ const char* RefusedOpcode(const Instruction& inst) {
+ 		case Opcode::S_SUBVECTOR_LOOP_BEGIN:
+ 		case Opcode::S_SUBVECTOR_LOOP_END: return "program counter";
+ 		case Opcode::S_SENDMSG:
++			// Control.cpp emits Sendmsg -> EmitVoid (no-op) for every non-mesh stage.
++			if (stage != ShaderType::Mesh) return nullptr;
++			return "wave message";
+ 		case Opcode::S_SETREG_B32:
+ 		case Opcode::S_TRAP:
+ 		case Opcode::S_TTRACEDATA: return "wave message";
+@@ -278,6 +293,19 @@ bool IsCompare(const Instruction& inst) {
+ 	       magic_enum::enum_name(inst.opcode).starts_with("V_CMP");
+ }
+ 
++constexpr size_t MaxSpillVgprs = 4;
++
++enum SpillBits : uint8_t {
++	SpillNone        = 0,
++	SpillScalar      = 1 << 0,
++	SpillMaskLo      = 1 << 1,
++	SpillMaskHi      = 1 << 2,
++	SpillFlagCovers  = 1 << 3,
++	SpillFlagNonzero = 1 << 4,
++	SpillFlagMaximal = 1 << 5,
++	SpillBaseMask    = SpillScalar | SpillMaskLo | SpillMaskHi,
++};
++
+ struct State {
+ 	Scalars          mask;     // scalar registers holding (values made from) lane masks
+ 	Scalars          covers;   // 64-bit masks holding every active lane, or zero in the whole wave
+@@ -285,10 +313,22 @@ struct State {
+ 	Scalars          nonzero;  // 64-bit masks with a lane in each half
+ 	Scalars          lanes;    // 64-bit lane masks on every path, per lane whatever the layout (from compares, EXEC,
+ 	                           // 0 / -1); other scalar bits (in the wave's layout) are no lane mask for a half
++	Scalars          maximal_masks;  // 64-bit masks equal to the shader's maximal EXEC
++	Scalars          within_maximal; // 64-bit masks within the shader's maximal EXEC
++	Scalars          covers_maximal; // 64-bit masks holding every lane of maximal EXEC, or zero in the whole wave
++	Scalars          s3_derived;     // Vertex NGG entry scalars derived from s3 (active vertex/prim counts)
++	Scalars          wave_size_dep;  // Vertex entry s2 (wave_size << 12u), refused if read
+ 	std::bitset<256> uniform;  // VGPRs the same in every active lane (computed from scalar values under this EXEC)
+-	bool             scc_mask = false;
+-	bool             active   = true; // each half has an active lane
+-	bool             uniform_load_rule = false; // UniformLoad applies (the proof's second pass)
++	std::bitset<256> uniform_wide; // VGPRs uniform across maximal EXEC and untouched while EXEC was narrowed
++	bool             scc_mask            = false;
++	int              scc_mask_reg        = -1; // even pair whose != 0 equals SCC, or -1
++	bool             active              = true; // each half has an active lane
++	bool             maximal_exec        = true; // EXEC equals maximal EXEC
++	bool             exec_within_maximal = true; // EXEC is within maximal EXEC
++	bool             uniform_load_rule   = false; // UniformLoad applies (the proof's second pass)
++	std::array<std::array<uint8_t, 64>, MaxSpillVgprs>  spill_kind {};
++	std::array<std::array<uint16_t, 64>, MaxSpillVgprs> spill_tag {};
++	std::array<uint16_t, 128>                           mask_tag {};
+ 	bool             operator==(const State&) const = default;
+ 
+ 	void Join(const State& other) {
+@@ -297,10 +337,33 @@ struct State {
+ 		within &= other.within;
+ 		nonzero &= other.nonzero;
+ 		lanes &= other.lanes;
++		maximal_masks &= other.maximal_masks;
++		within_maximal &= other.within_maximal;
++		covers_maximal &= other.covers_maximal;
++		s3_derived &= other.s3_derived;
++		wave_size_dep |= other.wave_size_dep;
+ 		uniform &= other.uniform;
++		uniform_wide &= other.uniform_wide;
+ 		scc_mask = scc_mask || other.scc_mask;
+-		active   = active && other.active;
+-		uniform_load_rule = uniform_load_rule || other.uniform_load_rule;
++		if (scc_mask_reg != other.scc_mask_reg) scc_mask_reg = -1;
++		active              = active && other.active;
++		maximal_exec        = maximal_exec && other.maximal_exec;
++		exec_within_maximal = exec_within_maximal && other.exec_within_maximal;
++		uniform_load_rule   = uniform_load_rule || other.uniform_load_rule;
++		for (size_t s = 0; s < MaxSpillVgprs; ++s) {
++			for (size_t l = 0; l < 64; ++l) {
++				if (spill_tag[s][l] != other.spill_tag[s][l] ||
++				    (spill_kind[s][l] & SpillBaseMask) != (other.spill_kind[s][l] & SpillBaseMask)) {
++					spill_kind[s][l] = SpillNone;
++					spill_tag[s][l]  = 0;
++				} else {
++					spill_kind[s][l] &= other.spill_kind[s][l];
++				}
++			}
++		}
++		for (size_t r = 0; r < 128; ++r) {
++			if (mask_tag[r] != other.mask_tag[r]) mask_tag[r] = 0;
++		}
+ 	}
+ };
+ 
+@@ -318,24 +381,32 @@ using Syms = std::array<Sym, 128>;
+ 
+ class Analysis {
+ public:
+-	Analysis(const Decoder::Program& program, const CFG::Graph& cfg, bool uniform_load_rule = false)
+-	    : m_program(program), m_cfg(cfg), m_uniform_load_rule(uniform_load_rule) {}
++	Analysis(const Decoder::Program& program, const CFG::Graph& cfg, ShaderType stage,
++	         bool uniform_load_rule = false)
++	    : m_program(program), m_cfg(cfg), m_stage(stage), m_uniform_load_rule(uniform_load_rule) {}
+ 
+ 	bool Run(std::string* reason) {
+ 		const auto& blocks = m_cfg.blocks;
+ 		if (blocks.empty() || m_cfg.irreducible) return Refuse(reason, "control flow");
++		PreScanSpillVgprs();
+ 		for (size_t i = 0; i < blocks.size(); ++i) m_index_of[blocks[i].id] = i;
+ 		std::vector<State> in(blocks.size());
+ 		std::vector<bool>  reached(blocks.size(), false);
+-		size_t             entry = 0;
+-		if (const auto found = m_index_of.find(m_cfg.entry_block); found != m_index_of.end()) entry = found->second;
+-		in[entry].mask.set(ExecLo).set(ExecHi);
+-		in[entry].uniform_load_rule = m_uniform_load_rule;
+-		reached[entry] = true;
++		m_entry = 0;
++		if (const auto found = m_index_of.find(m_cfg.entry_block); found != m_index_of.end()) m_entry = found->second;
++		in[m_entry].mask.set(ExecLo).set(ExecHi);
++		in[m_entry].lanes.set(ExecLo).set(ExecHi);
++		in[m_entry].mask_tag[ExecLo] = in[m_entry].mask_tag[ExecHi] = 0xffffu;
++		in[m_entry].uniform_load_rule = m_uniform_load_rule;
++		if (m_stage == ShaderType::Vertex) {
++			in[m_entry].s3_derived.set(3);
++			in[m_entry].wave_size_dep.set(2);
++		}
++		reached[m_entry] = true;
+ 		// The masks a block may receive (union) and the facts it surely receives (intersection), to a fixpoint.
+-		std::deque<size_t> work {entry};
++		std::deque<size_t> work {m_entry};
+ 		std::vector<bool>  queued(blocks.size(), false);
+-		queued[entry] = true;
++		queued[m_entry] = true;
+ 		for (uint32_t steps = 0; !work.empty(); ++steps) {
+ 			if (steps > 100000) return Refuse(reason, "analysis did not converge");
+ 			const auto block = work.front();
+@@ -343,7 +414,7 @@ public:
+ 			queued[block] = false;
+ 			State state   = in[block];
+ 			for (auto i = blocks[block].inst_begin; i < blocks[block].inst_end; ++i)
+-				Transfer(m_program.instructions[i], state);
++				Transfer(block, i, m_program.instructions[i], state);
+ 			for (const auto successor_id: blocks[block].successors) {
+ 				const auto found = m_index_of.find(successor_id);
+ 				if (found == m_index_of.end()) continue;
+@@ -373,7 +444,7 @@ public:
+ 					if (reason != nullptr) *reason = fmt::format("{} (0x{:x})", refused, m_program.instructions[i].pc);
+ 					return false;
+ 				}
+-				Transfer(m_program.instructions[i], state);
++				Transfer(block, i, m_program.instructions[i], state);
+ 			}
+ 			out[block] = state;
+ 		}
+@@ -482,8 +553,9 @@ private:
+ 	}
+ 
+ 	// Sources the same in every active lane: constants, scalar values (not masks), uniform VGPRs.
+-	static bool UniformSources(const Instruction& inst, const State& state) {
++	static bool UniformSources(const Instruction& inst, const State& state, int skip_src = -1) {
+ 		for (uint32_t s = 0; s < inst.src_count && s < 4; ++s) {
++			if (static_cast<int>(s) == skip_src) continue;
+ 			const auto& source = *Source(inst, s);
+ 			if (source.dpp) return false;
+ 			switch (source.kind) {
+@@ -527,8 +599,28 @@ private:
+ 		set.set(static_cast<size_t>(reg), value).set(static_cast<size_t>(reg) + 1, value);
+ 	}
+ 
++	static bool PairBoth(const Scalars& set, int reg) {
++		return PairBase(reg) && set.test(static_cast<size_t>(reg)) && set.test(static_cast<size_t>(reg) + 1);
++	}
++
++	static bool WithinMaximalOperand(const Operand& operand, const State& state) {
++		if (operand.kind == OperandKind::IntegerInlineConstant) return operand.value == 0u;
++		const int reg = ScalarIndex(operand);
++		if (reg == ExecLo) return state.exec_within_maximal;
++		return PairBoth(state.within_maximal, reg);
++	}
++
++	bool IsVertexPrologueExecSet(size_t block, const Instruction& inst, const State& state) const {
++		if (m_stage != ShaderType::Vertex || block != m_entry) return false;
++		if (inst.opcode != Opcode::S_LSHR_B64 || ScalarIndex(inst.dst) != ExecLo) return false;
++		if (inst.src0.kind != OperandKind::IntegerInlineConstant || inst.src0.signed_val != -1) return false;
++		const int shift = ScalarIndex(inst.src1);
++		return shift >= 0 && state.s3_derived.test(static_cast<size_t>(shift)) &&
++		       !state.mask.test(static_cast<size_t>(shift));
++	}
++
+ 	// The lane-mask facts after the instruction; whether it wrote EXEC within the old one.
+-	static bool UpdateMaskFacts(const Instruction& inst, const State& before, State& state) {
++	bool UpdateMaskFacts(size_t block, const Instruction& inst, const State& before, State& state) const {
+ 		Scalars written;
+ 		ScalarDefs(inst, false, written);
+ 		const bool writes_exec = written.test(ExecLo) || written.test(ExecHi);
+@@ -562,10 +654,60 @@ private:
+ 		state.covers &= ~written;
+ 		state.within &= ~written;
+ 		state.nonzero &= ~written;
++		state.maximal_masks &= ~written;
++		state.within_maximal &= ~written;
++		state.covers_maximal &= ~written;
+ 		if (writes_exec) {
+ 			if (!narrowing) state.covers.reset();
+ 			state.within.reset();
+-			state.active = !save && dst == ExecLo && pair && value.nonzero;
++			if (IsVertexPrologueExecSet(block, inst, before)) {
++				state.active              = true;
++				state.maximal_exec        = true;
++				state.exec_within_maximal = true;
++				state.covers_maximal.reset();
++			} else {
++				state.active = !save && dst == ExecLo && pair && value.nonzero;
++				if (narrowing) {
++					state.maximal_exec = false;
++				} else if (inst.opcode == Opcode::S_WQM_B64 && dst == ExecLo &&
++				           ScalarIndex(inst.src0) == ExecLo && before.maximal_exec &&
++				           before.uniform_wide.none()) {
++					// Pixel shader prologue WQM before any VGPR writes: still maximal EXEC.
++					state.maximal_exec        = true;
++					state.exec_within_maximal = true;
++					state.covers_maximal.reset();
++				} else {
++					bool stays_within = false;
++					bool is_maximal   = false;
++					if (!save && dst == ExecLo) {
++						switch (inst.opcode) {
++							case Opcode::S_MOV_B64:
++								stays_within = WithinMaximalOperand(inst.src0, before);
++								is_maximal   = PairBoth(before.maximal_masks, ScalarIndex(inst.src0));
++								break;
++							case Opcode::S_AND_B64:
++								stays_within = WithinMaximalOperand(inst.src0, before) ||
++								               WithinMaximalOperand(inst.src1, before);
++								break;
++							case Opcode::S_ANDN2_B64:
++								stays_within = WithinMaximalOperand(inst.src0, before);
++								break;
++							case Opcode::S_OR_B64:
++								stays_within = WithinMaximalOperand(inst.src0, before) &&
++								               WithinMaximalOperand(inst.src1, before);
++								break;
++							default: break;
++						}
++					}
++					state.exec_within_maximal = stays_within;
++					state.maximal_exec        = is_maximal;
++					if (stays_within) {
++						state.covers = state.covers_maximal;
++					} else {
++						state.covers_maximal.reset();
++					}
++				}
++			}
+ 			// The masks that now hold EXEC's lanes, or lie within them.
+ 			if (!save && dst == ExecLo) {
+ 				switch (inst.opcode) {
+@@ -590,24 +732,87 @@ private:
+ 			// The old EXEC: it holds the new one's lanes when that narrowed.
+ 			SetPair(state.covers, dst, narrowing);
+ 			SetPair(state.nonzero, dst, before.active);
++			SetPair(state.maximal_masks, dst, before.maximal_exec);
++			SetPair(state.within_maximal, dst, before.exec_within_maximal);
++			SetPair(state.covers_maximal, dst, before.maximal_exec);
+ 		} else if (pair && dst != ExecLo) {
+ 			SetPair(state.covers, dst, value.covers);
+ 			SetPair(state.within, dst, value.within);
+ 			SetPair(state.nonzero, dst, value.nonzero);
++			const auto cov_max = [&](const Operand& op) {
++				if (op.kind == OperandKind::IntegerInlineConstant) return op.value == 0u || op.signed_val == -1;
++				const int r = ScalarIndex(op);
++				return r == ExecLo ? before.maximal_exec : PairBoth(before.covers_maximal, r);
++			};
++			if (inst.opcode == Opcode::S_MOV_B64) {
++				const int s0 = ScalarIndex(inst.src0);
++				SetPair(state.maximal_masks, dst,
++				        s0 == ExecLo ? before.maximal_exec : PairBoth(before.maximal_masks, s0));
++				SetPair(state.within_maximal, dst, WithinMaximalOperand(inst.src0, before));
++				SetPair(state.covers_maximal, dst, cov_max(inst.src0));
++			} else if (inst.opcode == Opcode::S_AND_B64) {
++				SetPair(state.within_maximal, dst,
++				        WithinMaximalOperand(inst.src0, before) || WithinMaximalOperand(inst.src1, before));
++				SetPair(state.covers_maximal, dst, cov_max(inst.src0) && cov_max(inst.src1));
++			} else if (inst.opcode == Opcode::S_ANDN2_B64) {
++				SetPair(state.within_maximal, dst, WithinMaximalOperand(inst.src0, before));
++			} else if (inst.opcode == Opcode::S_OR_B64) {
++				SetPair(state.within_maximal, dst,
++				        WithinMaximalOperand(inst.src0, before) && WithinMaximalOperand(inst.src1, before));
++				SetPair(state.covers_maximal, dst, cov_max(inst.src0) && cov_max(inst.src1));
++			} else if (inst.opcode == Opcode::S_CSELECT_B64) {
++				SetPair(state.covers_maximal, dst, cov_max(inst.src0) && cov_max(inst.src1));
++			} else if (IsCompare(inst)) {
++				SetPair(state.within_maximal, dst, before.exec_within_maximal);
++				SetPair(state.covers_maximal, dst, before.maximal_exec && value.covers);
++			}
+ 		}
+ 		return writes_exec && narrowing;
+ 	}
+ 
+-	static void Transfer(const Instruction& inst, State& state) {
++	void Transfer(size_t block, uint32_t index, const Instruction& inst, State& state) const {
+ 		const State before   = state;
+-		const bool  narrowed = UpdateMaskFacts(inst, before, state);
++		const bool  narrowed = UpdateMaskFacts(block, inst, before, state);
+ 		// A write to EXEC that may add lanes: the writes under the old EXEC skipped them.
+-		if (WritesExec(inst) && !narrowed) state.uniform.reset();
++		// VGPRs uniform under maximal EXEC and untouched while narrowed remain uniform on restore.
++		if (WritesExec(inst) && !narrowed) {
++			if (state.exec_within_maximal && !IsVertexPrologueExecSet(block, inst, before)) {
++				state.uniform = before.uniform_wide;
++			} else {
++				state.uniform.reset();
++				state.uniform_wide.reset();
++				for (size_t s = 0; s < MaxSpillVgprs; ++s) {
++					for (size_t l = 0; l < 64; ++l) {
++						state.spill_kind[s][l] &= static_cast<uint8_t>(~(SpillFlagCovers | SpillFlagMaximal));
++					}
++				}
++			}
++		}
+ 		{
+ 			Scalars written;
+ 			ScalarDefs(inst, false, written);
+ 			state.lanes &= ~written;
++			state.s3_derived &= ~written;
++			state.wave_size_dep &= ~written;
++			for (size_t r = 0; r < 128; ++r) {
++				if (written.test(r)) state.mask_tag[r] = 0;
++			}
++			if (state.scc_mask_reg >= 0 &&
++			    (written.test(static_cast<size_t>(state.scc_mask_reg)) ||
++			     written.test(static_cast<size_t>(state.scc_mask_reg) + 1))) {
++				state.scc_mask_reg = -1;
++			}
+ 		}
++		const uint16_t inst_tag = static_cast<uint16_t>((index & 0x7fffu) + 1u);
++		const auto     set_pair_tag = [&](int reg, uint16_t tag) {
++			if (PairBase(reg)) {
++				state.mask_tag[static_cast<size_t>(reg)]     = tag;
++				state.mask_tag[static_cast<size_t>(reg) + 1] = tag;
++			}
++		};
++		// EXEC is always a valid lane mask; whenever EXEC is written give it a fresh tag.
++		state.lanes.set(ExecLo).set(ExecHi);
++		if (WritesExec(inst)) set_pair_tag(ExecLo, inst_tag);
+ 		switch (inst.family) {
+ 			case Family::SOP1:
+ 			case Family::SOP2:
+@@ -619,56 +824,216 @@ private:
+ 				const bool result_mask = mask && MaskOperation(inst.opcode);
+ 				if (SaveExec(inst.opcode)) {
+ 					WriteScalar(inst.dst, 2, true, state); // (the old EXEC)
+-					SetPair(state.lanes, ScalarIndex(inst.dst), NameHas64(inst.opcode));
++					const bool wide = NameHas64(inst.opcode);
++					SetPair(state.lanes, ScalarIndex(inst.dst), wide);
++					if (wide) set_pair_tag(ScalarIndex(inst.dst), inst_tag);
++					state.scc_mask     = true;
++					state.scc_mask_reg = wide ? ExecLo : -1;
+ 					break;
+ 				}
++				const int dst = ScalarIndex(inst.dst);
+ 				if (inst.family != Family::SOPC && inst.dst.kind != OperandKind::Unknown) {
+ 					WriteScalar(inst.dst, ScalarDestination64(inst.opcode) ? 2 : 1, result_mask, state);
+ 					// A 64-bit mask operation on lane masks makes one.
+ 					bool lanes = MaskOperation(inst.opcode) && NameHas64(inst.opcode);
+ 					for (uint32_t s = 0; lanes && s < inst.src_count && s < 4; ++s) lanes = LaneMask(*Source(inst, s), before);
+ 					if (inst.opcode == Opcode::S_CMOV_B64) lanes = lanes && LaneMask(inst.dst, before);
+-					SetPair(state.lanes, ScalarIndex(inst.dst), lanes);
++					SetPair(state.lanes, dst, lanes);
++					if (lanes) {
++						uint16_t tag = inst_tag;
++						if (inst.opcode == Opcode::S_MOV_B64) {
++							const int s0 = ScalarIndex(inst.src0);
++							if (PairBase(s0) && before.mask_tag[s0] != 0 &&
++							    before.mask_tag[s0] == before.mask_tag[s0 + 1]) {
++								tag = before.mask_tag[s0];
++							}
++						}
++						set_pair_tag(dst, tag);
++					}
++					if (m_stage == ShaderType::Vertex && dst >= 0 && dst < ExecLo && !ScalarDestination64(inst.opcode)) {
++						switch (inst.opcode) {
++							case Opcode::S_MOV_B32:
++							case Opcode::S_LSHR_B32:
++							case Opcode::S_SUB_I32:
++							case Opcode::S_AND_B32:
++							case Opcode::S_BFE_U32:
++							case Opcode::S_OR_B32: {
++								bool any_s3 = false;
++								for (uint32_t s = 0; s < inst.src_count && s < 2; ++s) {
++									const int sr = ScalarIndex(*Source(inst, s));
++									if (sr >= 0 && before.s3_derived.test(static_cast<size_t>(sr))) any_s3 = true;
++								}
++								if (any_s3) state.s3_derived.set(static_cast<size_t>(dst));
++								break;
++							}
++							default: break;
++						}
++					}
+ 				}
+ 				// (SCC from a lane mask, or kept; an operation that may write it, either.)
+-				if (WritesScc(inst.opcode)) state.scc_mask = mask;
+-				else if (!KeepsScc(inst.opcode)) state.scc_mask = before.scc_mask || mask;
++				if (WritesScc(inst.opcode)) {
++					state.scc_mask = mask;
++					if (mask && SetsSccFromMask64(inst.opcode) && PairBase(dst) &&
++					    (dst == ExecLo || (state.lanes.test(static_cast<size_t>(dst)) &&
++					                       state.lanes.test(static_cast<size_t>(dst) + 1)))) {
++						state.scc_mask_reg = dst;
++					} else {
++						state.scc_mask_reg = -1;
++					}
++				} else if (!KeepsScc(inst.opcode)) {
++					state.scc_mask     = before.scc_mask || mask;
++					state.scc_mask_reg = -1;
++				}
+ 				break;
+ 			}
+ 			case Family::SMEM: WriteScalar(inst.dst, std::max(inst.data_dwords, 1u), false, state); break;
+ 			case Family::VOPC:
+ 				WriteScalar(inst.dst, 2, true, state);
+ 				SetPair(state.lanes, ScalarIndex(inst.dst), true);
++				set_pair_tag(ScalarIndex(inst.dst), inst_tag);
+ 				break;
+ 			case Family::VOP1:
+ 			case Family::VOP2:
+ 			case Family::VOP3:
+ 			case Family::VOP3P: {
+-				if (inst.opcode == Opcode::V_READFIRSTLANE_B32 || inst.opcode == Opcode::V_READLANE_B32) {
++				if (inst.opcode == Opcode::V_WRITELANE_B32) {
++					if (inst.dst.kind == OperandKind::Vgpr && inst.dst.reg < 256 &&
++					    inst.src1.kind == OperandKind::IntegerInlineConstant && inst.src1.value < 64u) {
++						const int slot = m_spill_slot[inst.dst.reg];
++						if (slot >= 0) {
++							const auto lane = static_cast<size_t>(inst.src1.value);
++							const int  sr   = ScalarIndex(inst.src0);
++							if (sr >= 0 && before.mask.test(static_cast<size_t>(sr))) {
++								if (before.lanes.test(static_cast<size_t>(sr)) && before.mask_tag[sr] != 0) {
++									const int  pair_base = sr & ~1;
++									const bool cov_max =
++									    (pair_base == ExecLo && before.maximal_exec) ||
++									    PairBoth(before.covers_maximal, pair_base);
++									const bool nz =
++									    pair_base == ExecLo ? before.active : PairBoth(before.nonzero, pair_base);
++									const bool is_max =
++									    pair_base == ExecLo ? before.maximal_exec
++									                        : PairBoth(before.maximal_masks, pair_base);
++									uint8_t bits = (sr % 2 == 0) ? SpillMaskLo : SpillMaskHi;
++									if (cov_max) bits |= SpillFlagCovers;
++									if (nz) bits |= SpillFlagNonzero;
++									if (is_max) bits |= SpillFlagMaximal;
++									state.spill_kind[slot][lane] = bits;
++									state.spill_tag[slot][lane]  = before.mask_tag[sr];
++								} else {
++									state.spill_kind[slot][lane] = SpillNone;
++									state.spill_tag[slot][lane]  = 0;
++								}
++							} else if (inst.src0.kind != OperandKind::Vgpr) {
++								state.spill_kind[slot][lane] = SpillScalar;
++								state.spill_tag[slot][lane]  = 0;
++							} else {
++								state.spill_kind[slot][lane] = SpillNone;
++								state.spill_tag[slot][lane]  = 0;
++							}
++						}
++					}
++					break;
++				}
++				if (inst.opcode == Opcode::V_READLANE_B32) {
++					const int dst = ScalarIndex(inst.dst);
++					if (dst >= 0 && inst.src0.kind == OperandKind::Vgpr && inst.src0.reg < 256 &&
++					    inst.src1.kind == OperandKind::IntegerInlineConstant && inst.src1.value < 64u) {
++						const int slot = m_spill_slot[inst.src0.reg];
++						if (slot >= 0) {
++							const auto lane   = static_cast<size_t>(inst.src1.value);
++							const auto kind   = before.spill_kind[slot][lane];
++							const auto tag    = before.spill_tag[slot][lane];
++							const bool is_lo  = (kind & SpillMaskLo) != 0;
++							const bool is_hi  = (kind & SpillMaskHi) != 0;
++							const bool cov    = (kind & SpillFlagCovers) != 0;
++							const bool nz     = (kind & SpillFlagNonzero) != 0;
++							const bool is_max = (kind & SpillFlagMaximal) != 0;
++							if ((kind & SpillScalar) != 0) {
++								WriteScalar(inst.dst, 1, false, state);
++							} else if (is_lo && PairBase(dst) && tag != 0) {
++								WriteScalar(inst.dst, 1, true, state);
++								state.mask_tag[dst] = tag;
++								state.covers.set(static_cast<size_t>(dst), cov);
++								state.covers_maximal.set(static_cast<size_t>(dst), cov);
++								state.nonzero.set(static_cast<size_t>(dst), nz);
++								state.maximal_masks.set(static_cast<size_t>(dst), is_max);
++								state.within_maximal.set(static_cast<size_t>(dst), is_max);
++								if (dst + 1 < 128 && state.mask_tag[dst + 1] == tag) {
++									state.lanes.set(static_cast<size_t>(dst)).set(static_cast<size_t>(dst) + 1);
++								}
++							} else if (is_hi && dst > 0 && PairBase(dst - 1) && tag != 0) {
++								WriteScalar(inst.dst, 1, true, state);
++								state.mask_tag[dst] = tag;
++								state.covers.set(static_cast<size_t>(dst), cov);
++								state.covers_maximal.set(static_cast<size_t>(dst), cov);
++								state.nonzero.set(static_cast<size_t>(dst), nz);
++								state.maximal_masks.set(static_cast<size_t>(dst), is_max);
++								state.within_maximal.set(static_cast<size_t>(dst), is_max);
++								if (state.mask_tag[dst - 1] == tag) {
++									state.lanes.set(static_cast<size_t>(dst - 1)).set(static_cast<size_t>(dst));
++								}
++							} else {
++								WriteScalar(inst.dst, 1, false, state);
++							}
++							break;
++						}
++					}
++					WriteScalar(inst.dst, 1, false, state);
++					break;
++				}
++				if (inst.opcode == Opcode::V_READFIRSTLANE_B32) {
+ 					WriteScalar(inst.dst, 1, false, state);
+ 					break;
+ 				}
+ 				if (inst.family == Family::VOP3 && inst.dst.kind != OperandKind::Vgpr) {
+ 					// A VOP3-encoded compare (scalar destination): a lane mask.
+ 					WriteScalar(inst.dst, 2, true, state);
+-					SetPair(state.lanes, ScalarIndex(inst.dst), IsCompare(inst));
++					const bool cmp = IsCompare(inst);
++					SetPair(state.lanes, ScalarIndex(inst.dst), cmp);
++					if (cmp) set_pair_tag(ScalarIndex(inst.dst), inst_tag);
+ 					break;
+ 				}
+ 				if (inst.dst2.kind != OperandKind::Unknown && inst.dst2.kind != OperandKind::Null) {
+ 					WriteScalar(inst.dst2, 2, true, state); // (a carry out: a lane mask)
+ 					SetPair(state.lanes, ScalarIndex(inst.dst2), true);
++					set_pair_tag(ScalarIndex(inst.dst2), inst_tag);
++				}
++				if (inst.opcode == Opcode::V_MOVRELD_B32) {
++					state.uniform.reset();
++					state.uniform_wide.reset();
++					break;
++				}
++				if (inst.opcode == Opcode::V_MOVRELS_B32) {
++					if (inst.dst.kind == OperandKind::Vgpr && inst.dst.reg < 256) {
++						state.uniform.reset(inst.dst.reg);
++						state.uniform_wide.reset(inst.dst.reg);
++					}
++					break;
+ 				}
+ 				if (inst.dst.kind == OperandKind::Vgpr) {
+-					const bool uniform = LaneSelectSource(inst) < 0 && inst.opcode != Opcode::V_PERMLANE16_B32 &&
+-					                     inst.opcode != Opcode::V_PERMLANEX16_B32 && UniformSources(inst, before);
++					bool uniform = false;
++					if (inst.opcode == Opcode::V_CNDMASK_B32) {
++						Operand sel = inst.src2;
++						if (sel.kind == OperandKind::Unknown || sel.kind == OperandKind::Null) sel.kind = OperandKind::VccLo;
++						uniform = Facts(sel, before).covers && UniformSources(inst, before, 2);
++					} else {
++						uniform = LaneSelectSource(inst) < 0 && inst.opcode != Opcode::V_PERMLANE16_B32 &&
++						          inst.opcode != Opcode::V_PERMLANEX16_B32 && UniformSources(inst, before);
++					}
+ 					// (A write of part of the register keeps the rest: an SDWA selection, a 16-bit result (names with
+ 					// 16, but packed ones).)
+ 					const auto     name    = magic_enum::enum_name(inst.opcode);
+ 					const bool     partial = inst.dst.sdwa_sel != 6u ||
+ 					                     (name.find("16") != std::string_view::npos && !name.starts_with("V_PK_"));
+ 					const uint32_t count   = NameHas64(inst.opcode) ? 2u : 1u;
+-					for (uint32_t k = 0; k < count && inst.dst.reg + k < 256; ++k)
+-						state.uniform.set(inst.dst.reg + k, uniform && (!partial || before.uniform.test(inst.dst.reg + k)));
++					for (uint32_t k = 0; k < count && inst.dst.reg + k < 256; ++k) {
++						const bool u = uniform && (!partial || before.uniform.test(inst.dst.reg + k));
++						state.uniform.set(inst.dst.reg + k, u);
++						state.uniform_wide.set(inst.dst.reg + k,
++						                       before.maximal_exec && uniform &&
++						                           (!partial || before.uniform_wide.test(inst.dst.reg + k)));
++					}
+ 				}
+ 				break;
+ 			}
+@@ -684,7 +1049,10 @@ private:
+ 					                               static_cast<uint32_t>(std::popcount(inst.dmask)), 1u}) +
+ 					                     (inst.family == Family::MIMG ? 1u : 0u);
+ 					const bool uniform = UniformLoad(inst, before);
+-					for (uint32_t k = 0; k < written && inst.dst.reg + k < 256; ++k) state.uniform.set(inst.dst.reg + k, uniform);
++					for (uint32_t k = 0; k < written && inst.dst.reg + k < 256; ++k) {
++						state.uniform.set(inst.dst.reg + k, uniform);
++						state.uniform_wide.set(inst.dst.reg + k, before.maximal_exec && uniform);
++					}
+ 				}
+ 				break;
+ 			default: break;
+@@ -696,6 +1064,8 @@ private:
+ 		if (terminator.kind != CFG::TerminatorKind::ConditionalBranch || terminator.true_block == terminator.false_block)
+ 			return state;
+ 		const bool vcc_within = PairFacts(VccLo, state).within;
++		const bool scc_within = state.scc_mask && state.scc_mask_reg >= 0 &&
++		                        (state.scc_mask_reg == ExecLo || PairFacts(state.scc_mask_reg, state).within);
+ 		switch (terminator.condition) {
+ 			case CFG::BranchCondition::ExecZero: state.active = state.active || successor == terminator.false_block; break;
+ 			case CFG::BranchCondition::ExecNonZero: state.active = state.active || successor == terminator.true_block; break;
+@@ -705,6 +1075,12 @@ private:
+ 			case CFG::BranchCondition::VccNonZero:
+ 				state.active = state.active || (vcc_within && successor == terminator.true_block);
+ 				break;
++			case CFG::BranchCondition::SccZero:
++				state.active = state.active || (scc_within && successor == terminator.false_block);
++				break;
++			case CFG::BranchCondition::SccNonZero:
++				state.active = state.active || (scc_within && successor == terminator.true_block);
++				break;
+ 			default: break;
+ 		}
+ 		return state;
+@@ -723,8 +1099,14 @@ private:
+ 	// The reason the instruction is not lane-local in this state, or null.
+ 	const char* Check(size_t block, uint32_t index, const State& state) const {
+ 		const auto& inst = m_program.instructions[index];
+-		if (const char* refused = RefusedOpcode(inst)) return refused;
+-		{
++		if (const char* refused = RefusedOpcode(inst, m_stage)) return refused;
++		if (state.wave_size_dep.any()) {
++			Scalars uses;
++			ScalarUses(inst, uses);
++			if ((uses & state.wave_size_dep).any()) return "reads wave_size SGPR";
++		}
++		const bool vertex_prologue_exec = IsVertexPrologueExecSet(block, inst, state);
++		if (!vertex_prologue_exec) {
+ 			// EXEC is set by compares and by 64-bit mask operations (their sources checked below).
+ 			Scalars written;
+ 			ScalarDefs(inst, false, written);
+@@ -739,8 +1121,13 @@ private:
+ 			if (source.kind == OperandKind::VccZ || source.kind == OperandKind::ExecZ) return "VCCZ/EXECZ as data";
+ 			if (source.kind == OperandKind::Scc && state.scc_mask) return "SCC made from a lane mask";
+ 		}
+-		// (SCC from a lane mask tests the half's lanes, not the wave's.)
+-		if (state.scc_mask && ReadsScc(inst.opcode)) return "SCC made from a lane mask";
++		// (SCC from a lane mask tests the half's lanes, not the wave's; branches on a known 64-bit mask
++		// are checked by WaveBranches like EXEC/VCC branches.)
++		if (state.scc_mask && ReadsScc(inst.opcode)) {
++			const bool scc_branch =
++			    inst.opcode == Opcode::S_CBRANCH_SCC0 || inst.opcode == Opcode::S_CBRANCH_SCC1;
++			if (!scc_branch || state.scc_mask_reg < 0) return "SCC made from a lane mask";
++		}
+ 		const auto is_mask = [&](const Operand& operand) {
+ 			const auto reg = ScalarIndex(operand);
+ 			if (reg < 0) return false;
+@@ -756,7 +1143,7 @@ private:
+ 				for (uint32_t s = 0; s < std::max(inst.src_count, 2u); ++s) mask = mask || is_mask(*Source(inst, s));
+ 				if (mask && !MaskOperation(inst.opcode)) return "a lane mask used as a scalar value";
+ 				const int dst = ScalarIndex(inst.dst);
+-				if (dst == ExecLo || dst == ExecHi || SaveExec(inst.opcode)) {
++				if (!vertex_prologue_exec && (dst == ExecLo || dst == ExecHi || SaveExec(inst.opcode))) {
+ 					bool layout = !NameHas64(inst.opcode);
+ 					for (uint32_t s = 0; s < inst.src_count && s < 4; ++s) layout = layout || !LaneMask(*Source(inst, s), state);
+ 					if (inst.opcode == Opcode::S_CMOV_B64) layout = layout || !LaneMask(inst.dst, state);
+@@ -784,6 +1171,31 @@ private:
+ 			case Family::VOP3:
+ 			case Family::VOP3P:
+ 			case Family::VOPC: {
++				if (inst.opcode == Opcode::V_WRITELANE_B32) {
++					if (inst.dst.kind != OperandKind::Vgpr || inst.dst.reg >= 256 ||
++					    m_spill_slot[inst.dst.reg] < 0 ||
++					    inst.src1.kind != OperandKind::IntegerInlineConstant || inst.src1.value >= 64u ||
++					    inst.src0.kind == OperandKind::Vgpr)
++						return "V_WRITELANE";
++					const int sr = ScalarIndex(inst.src0);
++					if (sr >= 0 && state.mask.test(static_cast<size_t>(sr)) &&
++					    (!state.lanes.test(static_cast<size_t>(sr)) || state.mask_tag[sr] == 0))
++						return "V_WRITELANE";
++					break;
++				}
++				if (inst.opcode == Opcode::V_READLANE_B32) {
++					if (inst.src0.kind != OperandKind::Vgpr || inst.src0.reg >= 256 ||
++					    m_spill_slot[inst.src0.reg] < 0 ||
++					    inst.src1.kind != OperandKind::IntegerInlineConstant || inst.src1.value >= 64u)
++						return "V_READLANE";
++					const int  slot = m_spill_slot[inst.src0.reg];
++					const auto kind = state.spill_kind[slot][inst.src1.value];
++					const int  dst  = ScalarIndex(inst.dst);
++					if (kind == SpillNone || dst < 0) return "V_READLANE";
++					if ((kind & SpillMaskLo) != 0 && !PairBase(dst)) return "V_READLANE";
++					if ((kind & SpillMaskHi) != 0 && !(dst > 0 && PairBase(dst - 1))) return "V_READLANE";
++					break;
++				}
+ 				const auto select = LaneSelectSource(inst);
+ 				for (uint32_t s = 0; s < inst.src_count && s < 4; ++s)
+ 					if (static_cast<int>(s) != select && is_mask(*Source(inst, s))) return "a lane mask broadcast to the lanes";
+@@ -794,6 +1206,9 @@ private:
+ 						selector.kind = OperandKind::VccLo;
+ 					if (!LaneMask(selector, state)) return "a lane select from the wave's layout";
+ 				}
++				if (inst.opcode == Opcode::V_MOVRELS_B32 || inst.opcode == Opcode::V_MOVRELD_B32) {
++					if (state.mask.test(M0)) return "V_MOVREL indexed by a lane mask";
++				}
+ 				if (inst.opcode == Opcode::V_READFIRSTLANE_B32) {
+ 					// (A half without an active lane would read none of the wave's.)
+ 					if (!state.active) return "V_READFIRSTLANE where a half may have no active lane";
+@@ -822,6 +1237,7 @@ private:
+ 			add(ScalarIndex(source), SourceWidth(inst, s));
+ 		}
+ 		if (ReadsScc(inst.opcode)) uses.set(Scc);
++		if (inst.opcode == Opcode::V_MOVRELS_B32 || inst.opcode == Opcode::V_MOVRELD_B32) uses.set(M0);
+ 		if (inst.opcode == Opcode::S_CBRANCH_VCCZ || inst.opcode == Opcode::S_CBRANCH_VCCNZ ||
+ 		    (inst.opcode == Opcode::V_CNDMASK_B32 && inst.family == Family::VOP2))
+ 			add(VccLo, 2);
+@@ -862,10 +1278,42 @@ private:
+ 		}
+ 	}
+ 
++	// Whether an instruction can produce an observable side effect (memory write/atomic, export, barrier).
++	static bool HasObservableSideEffect(const Instruction& inst) {
++		if (inst.opcode == Opcode::S_BARRIER || inst.family == Family::DS) return true;
++		if (inst.family == Family::EXP) {
++			return inst.exp.en != 0u && inst.exp.target != 0x14u;
++		}
++		if (inst.family == Family::MUBUF || inst.family == Family::MTBUF ||
++		    inst.family == Family::FLAT || inst.family == Family::MIMG ||
++		    inst.family == Family::SMEM) {
++			const auto name = magic_enum::enum_name(inst.opcode);
++			return name.find("STORE") != std::string_view::npos ||
++			       name.find("ATOMIC") != std::string_view::npos;
++		}
++		return false;
++	}
++
++	// Pure scalar instruction safe to run before EXEC is zeroed on entry to a mask-SCC branch arm.
++	static bool IsPureScalarSetup(const Instruction& inst) {
++		switch (inst.family) {
++			case Family::SOP1:
++			case Family::SOP2:
++			case Family::SOPK:
++			case Family::SOPC: return true;
++			case Family::SOPP:
++				return inst.opcode == Opcode::S_NOP || inst.opcode == Opcode::S_WAITCNT ||
++				       inst.opcode == Opcode::S_WAITCNT_VSCNT ||
++				       inst.opcode == Opcode::S_CLAUSE || inst.opcode == Opcode::S_INST_PREFETCH;
++			default: return false;
++		}
++	}
++
+ 	// Through an instruction on a way where the half's lanes are inactive; refuses EXEC gaining them and barriers
+ 	// (the other half would wait at it alone).
+-	static const char* SymTransfer(const Instruction& inst, Syms& syms) {
++	static const char* SymTransfer(const Instruction& inst, Syms& syms, bool check_exec, bool has_merge) {
+ 		if (inst.opcode == Opcode::S_BARRIER) return "a barrier";
++		if (has_merge && inst.opcode == Opcode::V_WRITELANE_B32) return "SGPR spill write";
+ 		Scalars written;
+ 		ScalarDefs(inst, false, written);
+ 		if (written.none()) return nullptr;
+@@ -883,6 +1331,7 @@ private:
+ 		Sym       exec  = Sym::Unknown; // (EXEC after a SAVEEXEC)
+ 		switch (inst.opcode) {
+ 			case Opcode::S_MOV_B64: value = a; break;
++			case Opcode::S_WQM_B64: value = a == Sym::Zero ? Sym::Zero : Sym::Unknown; break;
+ 			case Opcode::S_CSELECT_B64: value = a == b ? a : Sym::Unknown; break;
+ 			case Opcode::S_CMOV_B64: value = a == pair(inst.dst) ? a : Sym::Unknown; break;
+ 			case Opcode::S_AND_B64: value = a == Sym::Zero || b == Sym::Zero ? Sym::Zero : a == b ? a : Sym::Unknown; break;
+@@ -892,7 +1341,9 @@ private:
+ 			case Opcode::S_AND_SAVEEXEC_B64:
+ 			case Opcode::S_ANDN1_SAVEEXEC_B64:
+ 				value = syms[ExecLo] == syms[ExecHi] ? syms[ExecLo] : Sym::Unknown;
+-				exec  = value == Sym::Zero ? Sym::Zero : Sym::Unknown;
++				exec  = (value == Sym::Zero || (inst.opcode == Opcode::S_AND_SAVEEXEC_B64 && a == Sym::Zero))
++				            ? Sym::Zero
++				            : Sym::Unknown;
+ 				break;
+ 			default:
+ 				if (IsCompare(inst)) value = syms[ExecLo] == Sym::Zero && syms[ExecHi] == Sym::Zero ? Sym::Zero : Sym::Unknown;
+@@ -902,14 +1353,15 @@ private:
+ 			if (written.test(r)) syms[r] = Sym::Unknown;
+ 		if (SaveExec(inst.opcode)) syms[ExecLo] = syms[ExecHi] = exec;
+ 		if (PairBase(dst) && (ScalarDestination64(inst.opcode) || IsCompare(inst))) syms[dst] = syms[dst + 1] = value;
+-		if (syms[ExecLo] != Sym::Zero || syms[ExecHi] != Sym::Zero) return "EXEC gaining a half's lanes";
++		if (check_exec && (syms[ExecLo] != Sym::Zero || syms[ExecHi] != Sym::Zero)) return "EXEC gaining a half's lanes";
+ 		return nullptr;
+ 	}
+ 
+ 	// The scalar registers at `merge` after the ways from `seed` (none reaching it: all unknown).
+ 	bool Ways(size_t seed, size_t merge, const Syms& entry, const std::vector<std::vector<size_t>>& successors,
+-	          Syms& at_merge, std::string* reason) const {
++	          Syms& at_merge, std::string* reason, bool exec_zero_pending = false) const {
+ 		const auto& blocks = m_cfg.blocks;
++		const bool  has_merge = merge < blocks.size();
+ 		const auto  join   = [](Syms& into, const Syms& from) {
+             bool changed = false;
+             for (size_t r = 0; r < into.size(); ++r)
+@@ -921,6 +1373,7 @@ private:
+ 		};
+ 		at_merge.fill(Sym::Unknown);
+ 		if (seed == merge) {
++			if (exec_zero_pending) return Refuse(reason, "EXEC not zeroed on mask-SCC branch");
+ 			at_merge = entry;
+ 			return true;
+ 		}
+@@ -937,13 +1390,41 @@ private:
+ 			work.pop_front();
+ 			queued[block] = false;
+ 			Syms syms     = in[block];
++			// For a converging branch (has_merge), EXEC must be zeroed by pure scalar setup inside seed
++			// before any other instruction. For an early-exit branch (!has_merge, e.g. pixel discard),
++			// pure ALU/loads may execute before the final S_MOV_B64 exec, s_exact, as long as no
++			// observable side effect (store, atomic, non-null export, barrier) runs while EXEC != Zero.
++			bool pending = exec_zero_pending &&
++			               (syms[ExecLo] != Sym::Zero || syms[ExecHi] != Sym::Zero);
+ 			for (auto i = blocks[block].inst_begin; i < blocks[block].inst_end; ++i) {
+ 				const auto& inst = m_program.instructions[i];
+-				if (const char* refused = SymTransfer(inst, syms)) {
++				if (pending) {
++					if (has_merge && !IsPureScalarSetup(inst)) {
++						if (reason != nullptr)
++							*reason = fmt::format("EXEC not zeroed before side effect (0x{:x})", inst.pc);
++						return false;
++					}
++					if (!has_merge && HasObservableSideEffect(inst)) {
++						if (reason != nullptr)
++							*reason = fmt::format("EXEC not zeroed before side effect (0x{:x})", inst.pc);
++						return false;
++					}
++				}
++				if (const char* refused = SymTransfer(inst, syms, !pending, has_merge)) {
+ 					if (reason != nullptr)
+ 						*reason = fmt::format("{} between a lane-mask branch and its merge (0x{:x})", refused, inst.pc);
+ 					return false;
+ 				}
++				if (pending && syms[ExecLo] == Sym::Zero && syms[ExecHi] == Sym::Zero) {
++					pending = false;
++				}
++			}
++			if (pending && has_merge) {
++				if (reason != nullptr && blocks[block].inst_end > blocks[block].inst_begin) {
++					const auto& last = m_program.instructions[blocks[block].inst_end - 1];
++					*reason = fmt::format("EXEC not zeroed in mask-SCC branch arm (0x{:x})", last.pc);
++				}
++				return false;
+ 			}
+ 			for (const auto s: successors[block]) {
+ 				if (s == merge) {
+@@ -1026,11 +1507,21 @@ private:
+ 			    terminator.true_block == terminator.false_block)
+ 				continue;
+ 			bool vcc = false, zero_taken = false; // (the way of a half without an active lane)
++			int  scc_reg = -1;
+ 			switch (terminator.condition) {
+ 				case CFG::BranchCondition::ExecZero: zero_taken = true; break;
+ 				case CFG::BranchCondition::ExecNonZero: break;
+ 				case CFG::BranchCondition::VccZero: vcc = zero_taken = true; break;
+ 				case CFG::BranchCondition::VccNonZero: vcc = true; break;
++				case CFG::BranchCondition::SccZero:
++					if (!out[b].scc_mask) continue;
++					scc_reg    = out[b].scc_mask_reg;
++					zero_taken = true;
++					break;
++				case CFG::BranchCondition::SccNonZero:
++					if (!out[b].scc_mask) continue;
++					scc_reg = out[b].scc_mask_reg;
++					break;
+ 				default: continue;
+ 			}
+ 			const auto half_way = m_index_of.find(zero_taken ? terminator.true_block : terminator.false_block);
+@@ -1043,16 +1534,22 @@ private:
+ 			size_t     merge   = count;
+ 			for (size_t k = 0; k < count && merge == count; ++k)
+ 				if (common[k] && static_cast<size_t>(std::ranges::count(post[k], true)) == members) merge = k;
+-			// At the branch, the half's bits are zero in EXEC, in VCC (a branch on VCC) and in masks within EXEC.
++			// At the branch, the half's bits are zero in EXEC (unless a mask-SCC branch whose arms
++			// immediately narrow EXEC from the zero mask), in VCC / scc_reg, and in masks within EXEC.
+ 			Syms entry;
+ 			entry.fill(Sym::Original);
+-			entry[ExecLo] = entry[ExecHi] = Sym::Zero;
++			const bool exec_zero_at_branch =
++			    scc_reg < 0 || scc_reg == ExecLo || PairFacts(scc_reg, out[b]).covers;
++			if (exec_zero_at_branch) {
++				entry[ExecLo] = entry[ExecHi] = Sym::Zero;
++				for (int r = 0; r < M0; r += 2)
++					if (PairFacts(r, out[b]).within) entry[r] = entry[r + 1] = Sym::Zero;
++			}
+ 			if (vcc) entry[VccLo] = entry[VccHi] = Sym::Zero;
+-			for (int r = 0; r < M0; r += 2)
+-				if (PairFacts(r, out[b]).within) entry[r] = entry[r + 1] = Sym::Zero;
++			if (scc_reg >= 0 && PairBase(scc_reg)) entry[scc_reg] = entry[scc_reg + 1] = Sym::Zero;
+ 			Syms half, wave;
+-			if (!Ways(half_way->second, merge, entry, successors, half, reason) ||
+-			    !Ways(wave_way->second, merge, entry, successors, wave, reason))
++			if (!Ways(half_way->second, merge, entry, successors, half, reason, !exec_zero_at_branch) ||
++			    !Ways(wave_way->second, merge, entry, successors, wave, reason, !exec_zero_at_branch))
+ 				return false;
+ 			if (merge == count) continue;
+ 			std::string escaping;
+@@ -1070,6 +1567,90 @@ private:
+ 		return true;
+ 	}
+ 
++	// Pre-scan VGPRs that are exclusively SGPR spill slots (only written by V_WRITELANE_B32 with
++	// inline constant lane < 64 and only read by V_READLANE_B32 with inline constant lane < 64).
++	void PreScanSpillVgprs() {
++		m_spill_slot.fill(-1);
++		std::bitset<256> candidate;
++		std::bitset<256> non_spill;
++		const auto mark_range = [&](const Operand& op, uint32_t count) {
++			if (op.kind != OperandKind::Vgpr) return;
++			for (uint32_t k = 0; k < count && op.reg + k < 256; ++k) non_spill.set(op.reg + k);
++		};
++		for (const auto& inst: m_program.instructions) {
++			if (inst.opcode == Opcode::V_MOVRELD_B32) {
++				// Dynamic VGPR write could alias any VGPR.
++				return;
++			}
++			if (inst.opcode == Opcode::V_WRITELANE_B32) {
++				if (inst.dst.kind == OperandKind::Vgpr && inst.dst.reg < 256 &&
++				    inst.src1.kind == OperandKind::IntegerInlineConstant && inst.src1.value < 64u &&
++				    inst.src0.kind != OperandKind::Vgpr) {
++					candidate.set(inst.dst.reg);
++				} else {
++					mark_range(inst.dst, 1);
++					mark_range(inst.src0, 1);
++				}
++				continue;
++			}
++			if (inst.opcode == Opcode::V_READLANE_B32) {
++				if (inst.src0.kind == OperandKind::Vgpr && inst.src0.reg < 256 &&
++				    inst.src1.kind == OperandKind::IntegerInlineConstant && inst.src1.value < 64u) {
++					candidate.set(inst.src0.reg);
++				} else {
++					mark_range(inst.src0, 1);
++				}
++				continue;
++			}
++			uint32_t dst_w = NameHas64(inst.opcode) ? 2u : 1u;
++			uint32_t src0_w = NameHas64(inst.opcode) ? 2u : 1u;
++			uint32_t src_w = NameHas64(inst.opcode) ? 2u : 1u;
++			switch (inst.family) {
++				case Family::MIMG:
++					dst_w = std::max({inst.data_dwords, inst.data_components,
++					                  static_cast<uint32_t>(std::popcount(inst.dmask)), 1u}) +
++					        1u;
++					if (inst.image_nsa_dwords != 0u) {
++						src0_w = 1u;
++						for (uint32_t n = 0; n < inst.image_address_components && n < Decoder::MaxImageNsaAddressComponents; ++n) {
++							if (inst.image_nsa_addr[n] < 256u) non_spill.set(inst.image_nsa_addr[n]);
++						}
++					} else {
++						src0_w = inst.image_address_components != 0u ? inst.image_address_components : 8u;
++					}
++					src_w  = 1u;
++					break;
++				case Family::MUBUF:
++				case Family::MTBUF:
++					dst_w  = std::max({inst.data_dwords, inst.data_components, 1u});
++					src0_w = std::max((inst.idxen ? 1u : 0u) + (inst.offen ? 1u : 0u), 1u);
++					src_w  = 1u;
++					break;
++				case Family::FLAT:
++					dst_w  = std::max({inst.data_dwords, inst.data_components, 1u});
++					src0_w = 2u;
++					src_w  = dst_w;
++					break;
++				case Family::DS:
++					dst_w  = std::max({inst.data_dwords, inst.data_components, 2u});
++					src0_w = 2u;
++					src_w  = dst_w;
++					break;
++				default: break;
++			}
++			mark_range(inst.dst, dst_w);
++			mark_range(inst.dst2, 2);
++			mark_range(inst.src0, src0_w);
++			for (uint32_t s = 1; s < 4; ++s) mark_range(*Source(inst, s), src_w);
++		}
++		int next_slot = 0;
++		for (size_t r = 0; r < 256 && next_slot < static_cast<int>(MaxSpillVgprs); ++r) {
++			if (candidate.test(r) && !non_spill.test(r)) {
++				m_spill_slot[r] = next_slot++;
++			}
++		}
++	}
++
+ 	// V_READFIRSTLANE at `index` heads a waterfall loop: the next compare in its block tests its source against it,
+ 	// an EXEC save takes that compare's lanes, and its block is in a loop that repeats while EXEC is not zero.
+ 	bool Waterfall(size_t block, uint32_t index) const {
+@@ -1111,14 +1692,28 @@ private:
+ 			if (std::ranges::find(loop.body_blocks, id) == loop.body_blocks.end() && loop.header != id) continue;
+ 			const auto* latch = m_cfg.FindBlock(loop.latch);
+ 			if (latch == nullptr || latch->inst_end == latch->inst_begin) continue;
+-			if (m_program.instructions[latch->inst_end - 1].opcode == Opcode::S_CBRANCH_EXECNZ) return true;
++			const auto last_op = m_program.instructions[latch->inst_end - 1].opcode;
++			if (last_op == Opcode::S_CBRANCH_EXECNZ) return true;
++			if (last_op == Opcode::S_CBRANCH_SCC1 && latch->inst_end >= latch->inst_begin + 3u) {
++				// S_ANDN2_B64 r, r, exec_lo; S_MOV_B64 exec_lo, r; S_CBRANCH_SCC1 header
++				const auto& mov = m_program.instructions[latch->inst_end - 2];
++				const auto& sub = m_program.instructions[latch->inst_end - 3];
++				if (mov.opcode == Opcode::S_MOV_B64 && ScalarIndex(mov.dst) == ExecLo &&
++				    sub.opcode == Opcode::S_ANDN2_B64 && ScalarIndex(sub.dst) == ScalarIndex(mov.src0) &&
++				    ScalarIndex(sub.src0) == ScalarIndex(sub.dst) && ScalarIndex(sub.src1) == ExecLo) {
++					return true;
++				}
++			}
+ 		}
+ 		return false;
+ 	}
+ 
+ 	const Decoder::Program&              m_program;
+ 	const CFG::Graph&                    m_cfg;
++	ShaderType                           m_stage             = ShaderType::Compute;
++	size_t                               m_entry             = 0;
+ 	bool                                 m_uniform_load_rule = false;
++	std::array<int8_t, 256>              m_spill_slot {};
+ 	std::unordered_map<uint32_t, size_t> m_index_of;
+ };
+ 
+@@ -1136,12 +1731,13 @@ bool UniformLoadsEnabled() {
+ 
+ } // namespace
+ 
+-bool IsWaveLaneLocal(const Decoder::Program& program, std::string* reason, bool* uniform_loads) {
++bool IsWaveLaneLocal(const Decoder::Program& program, std::string* reason, bool* uniform_loads,
++                     ShaderType stage) {
+ 	// (On the program's own branches: the structured graph routes some through variables, scalar state of its own.)
+ 	const auto cfg = CFG::BuildGraph(program);
+ 	if (uniform_loads != nullptr) *uniform_loads = false;
+-	if (Analysis(program, cfg).Run(reason)) return true;
+-	if (!UniformLoadsEnabled() || !Analysis(program, cfg, true).Run(reason)) return false;
++	if (Analysis(program, cfg, stage).Run(reason)) return true;
++	if (!UniformLoadsEnabled() || !Analysis(program, cfg, stage, true).Run(reason)) return false;
+ 	if (uniform_loads != nullptr) *uniform_loads = true;
+ 	return true;
+ }
+diff --git a/src/graphics/shader/recompiler/frontend/translate/Translate.cpp b/src/graphics/shader/recompiler/frontend/translate/Translate.cpp
+index 731fcc20..b5c595df 100644
+--- a/src/graphics/shader/recompiler/frontend/translate/Translate.cpp
++++ b/src/graphics/shader/recompiler/frontend/translate/Translate.cpp
+@@ -1104,19 +1104,29 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+ 	IR::Program result;
+ 	result.stage               = options.stage;
+ 	result.wave_size           = options.wave_size;
+-	if (options.stage == ShaderType::Compute && options.wave_size == 64u &&
+-	    GetCodegenOptions().lane_local && GetHostComputeSubgroups32() && options.input_info.compute != nullptr &&
+-	    options.input_info.compute->host_subgroup_size == 32u) {
+-		// KYTY_LANE_LOCAL (CodegenOptions.h): one guest lane per host invocation when proven.
+-		static const bool log = std::getenv("KYTY_LANE_LOCAL_LOG") != nullptr;
+-		std::string       reason;
+-		bool              uniform_loads = false;
+-		result.lane_local = IsWaveLaneLocal(decoded, log ? &reason : nullptr, &uniform_loads) &&
+-		                    !uniform_loads;
+-		if (log) {
+-			std::printf("LaneLocal CS %016llx: %s\n",
+-			            static_cast<unsigned long long>(options.shader_hash),
+-			            result.lane_local ? "yes" : uniform_loads ? "uniform loads only" : reason.c_str());
++	if (options.wave_size == 64u && GetCodegenOptions().lane_local) {
++		const bool nvidia_compute =
++		    options.stage == ShaderType::Compute && GetHostComputeSubgroups32() &&
++		    options.input_info.compute != nullptr &&
++		    options.input_info.compute->host_subgroup_size == 32u;
++		const bool amd_wave32 =
++		    GetHostWave32Control() &&
++		    (options.stage == ShaderType::Compute || options.stage == ShaderType::Pixel ||
++		     options.stage == ShaderType::Mesh || options.stage == ShaderType::Vertex);
++		if (nvidia_compute || amd_wave32) {
++			// KYTY_LANE_LOCAL (CodegenOptions.h): one guest lane per host invocation when proven
++			// (32-wide subgroup on NVIDIA, or requiredSubgroupSize=32 / varying wave32 on RDNA3).
++			static const bool log = std::getenv("KYTY_LANE_LOCAL_LOG") != nullptr;
++			std::string       reason;
++			bool              uniform_loads = false;
++			result.lane_local =
++			    IsWaveLaneLocal(decoded, log ? &reason : nullptr, &uniform_loads, options.stage) &&
++			    !uniform_loads;
++			if (log) {
++				std::printf("LaneLocal stage=%u %016llx: %s\n", static_cast<unsigned>(options.stage),
++				            static_cast<unsigned long long>(options.shader_hash),
++				            result.lane_local ? "yes" : uniform_loads ? "uniform loads only" : reason.c_str());
++			}
+ 		}
+ 	}
+ 	result.shader_hash         = options.shader_hash;
+diff --git a/src/graphics/shader/recompiler/frontend/translate/Translate.h b/src/graphics/shader/recompiler/frontend/translate/Translate.h
+index 7bc12960..dbb8e12c 100644
+--- a/src/graphics/shader/recompiler/frontend/translate/Translate.h
++++ b/src/graphics/shader/recompiler/frontend/translate/Translate.h
+@@ -41,6 +41,6 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+ // KYTY_LANE_LOCAL_UNIFORM_LOADS=1 (buffer loads taken as uniform; not used here: such a program keeps
+ // two lanes per invocation).
+ bool IsWaveLaneLocal(const Decoder::Program& program, std::string* reason = nullptr,
+-                     bool* uniform_loads = nullptr);
++                     bool* uniform_loads = nullptr, ShaderType stage = ShaderType::Compute);
+ 
+ } // namespace Libs::Graphics::ShaderRecompiler::Frontend
+diff --git a/src/graphics/shader/recompiler/ir/Program.cpp b/src/graphics/shader/recompiler/ir/Program.cpp
+index 74316e84..ba79abb8 100644
+--- a/src/graphics/shader/recompiler/ir/Program.cpp
++++ b/src/graphics/shader/recompiler/ir/Program.cpp
+@@ -161,9 +161,10 @@ CompiledShaderInfo Program::TakeCompiledInfo() && {
+ 	    .wave_size       = wave_size,
+ 	    .user_data_base  = user_data_base,
+ 	    .user_data_count = user_data_count,
+-	    .scratch_dwords  = scratch_dwords,
++	    .scratch_dwords     = scratch_dwords,
+ 	    .has_address_writes = has_address_writes,
+-	    .info            = std::move(info),
++	    .lane_local         = lane_local,
++	    .info               = std::move(info),
+ 	    .bindings        = std::move(bindings),
+ 	    .write_ranges    = std::move(write_ranges),
+ 	};
+diff --git a/src/graphics/shader/recompiler/ir/ProgramClone.cpp b/src/graphics/shader/recompiler/ir/ProgramClone.cpp
+index 81199983..c2ed77a4 100644
+--- a/src/graphics/shader/recompiler/ir/ProgramClone.cpp
++++ b/src/graphics/shader/recompiler/ir/ProgramClone.cpp
+@@ -36,7 +36,7 @@ namespace {
+ static_assert(sizeof(Inst) == 104, "IR::Inst changed: update CloneProgram");
+ static_assert(sizeof(Block) == 9256, "IR::Block changed: update CloneProgram");
+ static_assert(sizeof(ResourcePlan) == 712, "IR::ResourcePlan changed: update CloneProgram");
+-static_assert(sizeof(Program) == 1016, "IR::Program changed: update CloneProgram");
++static_assert(sizeof(Program) == 1040, "IR::Program changed: update CloneProgram");
+ static_assert(sizeof(BlockInfo) == 192, "IR::BlockInfo changed: update CloneProgram");
+ static_assert(sizeof(DescriptorSource) == 240, "IR::DescriptorSource changed: update CloneProgram");
+ static_assert(sizeof(ResourceBlock) == 64, "IR::ResourceBlock changed: update CloneProgram");
+diff --git a/src/graphics/shader/recompiler/ir/ProgramCodec.cpp b/src/graphics/shader/recompiler/ir/ProgramCodec.cpp
+index 297388eb..9f530cb5 100644
+--- a/src/graphics/shader/recompiler/ir/ProgramCodec.cpp
++++ b/src/graphics/shader/recompiler/ir/ProgramCodec.cpp
+@@ -36,12 +36,12 @@ static_assert(sizeof(StageInput) == 56, "IR::StageInput changed: update ProgramC
+ static_assert(sizeof(StageOutput) == 48, "IR::StageOutput changed: update ProgramCodec");
+ static_assert(sizeof(ShaderInfo) == 192, "IR::ShaderInfo changed: update ProgramCodec");
+ static_assert(sizeof(DescriptorBinding) == 32, "IR::DescriptorBinding changed: update ProgramCodec");
+-static_assert(sizeof(BindingLayout) == 72, "IR::BindingLayout changed: update ProgramCodec");
++static_assert(sizeof(BindingLayout) == 96, "IR::BindingLayout changed: update ProgramCodec");
+ static_assert(sizeof(WriteRangeNode) == 24, "IR::WriteRangeNode changed: update ProgramCodec");
+ static_assert(sizeof(WriteRangeAccess) == 20, "IR::WriteRangeAccess changed: update ProgramCodec");
+ static_assert(sizeof(BufferWriteRange) == 40, "IR::BufferWriteRange changed: update ProgramCodec");
+ static_assert(sizeof(WriteRangeProgram) == 48, "IR::WriteRangeProgram changed: update ProgramCodec");
+-static_assert(sizeof(CompiledShaderInfo) == 352, "IR::CompiledShaderInfo changed: update ProgramCodec");
++static_assert(sizeof(CompiledShaderInfo) == 376, "IR::CompiledShaderInfo changed: update ProgramCodec");
+ static_assert(sizeof(DescriptorSource) == 240, "IR::DescriptorSource changed: update ProgramCodec");
+ static_assert(sizeof(DescriptorSource::IndirectDescriptor) == 96,
+               "IR::DescriptorSource::IndirectDescriptor changed: update ProgramCodec");
+@@ -694,6 +694,7 @@ void Read(CodecReader& r, BindingLayout& v) {
+ 	v.mip_stats_count       = r.U32();
+ 	v.user_data_registers   = r.Words();
+ 	ReadVector(r, v.descriptors);
++	v.Finalize();
+ }
+ 
+ void Write(CodecWriter& w, const WriteRangeProgram& v) {
+@@ -1169,6 +1170,7 @@ void EncodeCompiledShaderInfo(const CompiledShaderInfo& value, std::vector<uint8
+ 	w.U32(value.scratch_dwords);
+ 	w.U32(value.param_export_mask);
+ 	w.Bool(value.has_address_writes);
++	w.Bool(value.lane_local);
+ 	Write(w, value.info);
+ 	Write(w, value.bindings);
+ 	Write(w, value.write_ranges);
+@@ -1184,6 +1186,7 @@ bool DecodeCompiledShaderInfo(std::span<const uint8_t> bytes, CompiledShaderInfo
+ 	value.scratch_dwords     = r.U32();
+ 	value.param_export_mask  = r.U32();
+ 	value.has_address_writes = r.Bool();
++	value.lane_local         = r.Bool();
+ 	Read(r, value.info);
+ 	Read(r, value.bindings);
+ 	Read(r, value.write_ranges);
+diff --git a/src/graphics/shader/recompiler/ir/ShaderIR.h b/src/graphics/shader/recompiler/ir/ShaderIR.h
+index c6b1dbc3..774d4a38 100644
+--- a/src/graphics/shader/recompiler/ir/ShaderIR.h
++++ b/src/graphics/shader/recompiler/ir/ShaderIR.h
+@@ -391,6 +391,9 @@ enum class DescriptorBindingKind : uint32_t {
+ 	// Buffers only ever read by ReadConstBuffer at immediate offsets (UniformBufferResources):
+ 	// bound as uniform buffers instead of in Buffers, so the reads go through the constant cache.
+ 	UniformBuffers,
++	// Read-only storage buffers separated from written storage buffers so every read-only buffer
++	// keeps DecorationNonWritable even when the shader writes to other storage buffers.
++	ReadOnlyBuffers,
+ 	Count,
+ };
+ 
+@@ -401,7 +404,7 @@ inline constexpr uint32_t UniformBufferBytes     = 65536u;
+ inline constexpr uint32_t UniformBufferBaseSlack = 256u;
+ 
+ static_assert(static_cast<uint32_t>(DescriptorBindingKind::Samplers) == 49u);
+-static_assert(static_cast<uint32_t>(DescriptorBindingKind::Count) == 58u);
++static_assert(static_cast<uint32_t>(DescriptorBindingKind::Count) == 59u);
+ 
+ struct PushData {
+ 	static constexpr uint32_t DwordCount = 32;
+@@ -560,6 +563,58 @@ struct BindingLayout {
+ 	uint32_t                       mip_stats_count = 0;
+ 	std::vector<uint32_t>          user_data_registers;
+ 	std::vector<DescriptorBinding> descriptors;
++	// Derived summary fields (populated by Finalize() in AllocateBindings / ProgramCodec::Read).
++	uint64_t                       uniform_buffer_mask = 0;
++	uint32_t                       total_descriptors   = 0;
++	uint32_t                       partial_writes      = 0;
++	uint32_t                       partial_descriptors = 0;
++	uint8_t                        binding_flags       = 0;
++
++	static constexpr uint8_t FlagFlattenedSrt = 1u << 0u;
++	static constexpr uint8_t FlagShaderData   = 1u << 1u;
++	static constexpr uint8_t FlagGds          = 1u << 2u;
++
++	[[nodiscard]] bool HasFlattenedSrt() const noexcept {
++		return (binding_flags & FlagFlattenedSrt) != 0u;
++	}
++	[[nodiscard]] bool HasShaderData() const noexcept {
++		return (binding_flags & FlagShaderData) != 0u;
++	}
++	[[nodiscard]] bool HasGds() const noexcept {
++		return (binding_flags & FlagGds) != 0u;
++	}
++	void Finalize() noexcept {
++		uniform_buffer_mask = 0;
++		total_descriptors   = 0;
++		partial_writes      = 0;
++		partial_descriptors = 0;
++		binding_flags       = 0;
++		for (const auto& binding: descriptors) {
++			const uint32_t count =
++			    binding.resources.empty() ? 1u : static_cast<uint32_t>(binding.resources.size());
++			total_descriptors += count;
++			const bool skipped_on_partial =
++			    binding.kind == DescriptorBindingKind::Samplers ||
++			    ImageBindingResourceClass(binding.kind) != ImageResourceClass::None;
++			if (!skipped_on_partial) {
++				partial_writes++;
++				partial_descriptors += count;
++			}
++			switch (binding.kind) {
++				case DescriptorBindingKind::UniformBuffers:
++					for (const auto resource: binding.resources) {
++						if (resource < 64u) {
++							uniform_buffer_mask |= uint64_t {1} << resource;
++						}
++					}
++					break;
++				case DescriptorBindingKind::FlattenedSrt: binding_flags |= FlagFlattenedSrt; break;
++				case DescriptorBindingKind::ShaderData: binding_flags |= FlagShaderData; break;
++				case DescriptorBindingKind::Gds: binding_flags |= FlagGds; break;
++				default: break;
++			}
++		}
++	}
+ 
+ 	[[nodiscard]] uint32_t MipStatsOffsetDword() const {
+ 		return memory_offset_dword + (memory_offset_count + 3u) / 4u;
+@@ -746,6 +801,7 @@ struct CompiledShaderInfo {
+ 	uint32_t                      scratch_dwords      = 0;
+ 	uint32_t                      param_export_mask   = 0;
+ 	bool                          has_address_writes  = false;
++	bool                          lane_local          = false;
+ 	ShaderInfo                    info;
+ 	BindingLayout                 bindings;
+ 	WriteRangeProgram             write_ranges;
+diff --git a/src/graphics/shader/recompiler/ir/passes/BindingLayout.cpp b/src/graphics/shader/recompiler/ir/passes/BindingLayout.cpp
+index b098dee8..c66bdff6 100644
+--- a/src/graphics/shader/recompiler/ir/passes/BindingLayout.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/BindingLayout.cpp
+@@ -186,14 +186,31 @@ void AllocateBindings(Program& program, uint32_t push_data_start_dword, bool lds
+ 
+ 	auto uniform_buffers = UniformBufferResources(program);
+ 	if (!program.info.buffers.empty()) {
+-		std::vector<uint32_t> resources;
++		std::vector<uint32_t> rw_resources;
++		std::vector<uint32_t> ro_resources;
+ 		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+ 			if (!std::ranges::binary_search(uniform_buffers, i)) {
+-				resources.push_back(i);
++				if (program.info.buffers[i].written || program.info.buffers[i].atomic) {
++					rw_resources.push_back(i);
++				} else {
++					ro_resources.push_back(i);
++				}
+ 			}
+ 		}
+-		if (!resources.empty()) {
+-			AddBinding(next, DescriptorBindingKind::Buffers, std::move(resources));
++		if (!rw_resources.empty() && !ro_resources.empty() && GetCodegenOptions().readonly_buffers) {
++			AddBinding(next, DescriptorBindingKind::Buffers, std::move(rw_resources));
++			AddBinding(next, DescriptorBindingKind::ReadOnlyBuffers, std::move(ro_resources));
++		} else {
++			std::vector<uint32_t> resources;
++			resources.reserve(rw_resources.size() + ro_resources.size());
++			for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
++				if (!std::ranges::binary_search(uniform_buffers, i)) {
++					resources.push_back(i);
++				}
++			}
++			if (!resources.empty()) {
++				AddBinding(next, DescriptorBindingKind::Buffers, std::move(resources));
++			}
+ 		}
+ 	}
+ 	if (!uniform_buffers.empty()) {
+@@ -261,6 +278,7 @@ void AllocateBindings(Program& program, uint32_t push_data_start_dword, bool lds
+ 		AddBinding(next, DescriptorBindingKind::MipStats);
+ 	}
+ 
++	next.Finalize();
+ 	program.bindings                = std::move(next);
+ 	program.binding_layout_complete = true;
+ }
+diff --git a/src/graphics/shader/recompiler/ir/passes/ConstantPropagation.cpp b/src/graphics/shader/recompiler/ir/passes/ConstantPropagation.cpp
+index 2b8448fe..4c864035 100644
+--- a/src/graphics/shader/recompiler/ir/passes/ConstantPropagation.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/ConstantPropagation.cpp
+@@ -40,6 +40,17 @@ bool LanesImply(Value lanes, Value predicate, std::vector<const Inst*>& phis, ui
+ 		case ValueOpcode::LogicalAnd:
+ 			return LanesImply(inst->Arg(0), predicate, phis, budget) ||
+ 			       LanesImply(inst->Arg(1), predicate, phis, budget);
++		case ValueOpcode::LogicalOr:
++			return LanesImply(inst->Arg(0), predicate, phis, budget) &&
++			       LanesImply(inst->Arg(1), predicate, phis, budget);
++		case ValueOpcode::SelectU1: {
++			const auto cond = inst->Arg(0).Resolve();
++			if (cond.IsImmediate() && cond.GetType() == Type::U1) {
++				return LanesImply(inst->Arg(cond.U1() ? 1u : 2u), predicate, phis, budget);
++			}
++			return LanesImply(inst->Arg(1), predicate, phis, budget) &&
++			       LanesImply(inst->Arg(2), predicate, phis, budget);
++		}
+ 		case ValueOpcode::Phi: {
+ 			if (std::ranges::find(phis, inst) != phis.end()) {
+ 				return true;
+@@ -990,6 +1001,27 @@ void FoldInstruction(Block& block, Block::iterator instruction,
+ 		case ValueOpcode::BitwiseAnd32:
+ 			if (!FoldU32(inst, [](uint32_t a, uint32_t b) { return a & b; })) {
+ 				ReplaceBinaryIdentity(inst, Type::U32, 0xffffffffu);
++				if (sets != nullptr && inst.GetOpcode() == ValueOpcode::BitwiseAnd32) {
++					auto lhs = Arg(inst, 0);
++					auto rhs = Arg(inst, 1);
++					if (IsImmediate(lhs, Type::U32)) {
++						std::swap(lhs, rhs);
++					}
++					if (IsImmediate(rhs, Type::U32) && !IsImmediate(lhs, Type::U32)) {
++						const uint32_t mask = rhs.U32();
++						bool           redundant =
++						    sets->known_zeros && ((~mask & ~sets->KnownZeros(lhs)) == 0u);
++						if (!redundant) {
++							if (const auto values = sets->Of(lhs); values.has_value()) {
++								redundant = std::ranges::all_of(
++								    *values, [mask](uint32_t v) { return (v & mask) == v; });
++							}
++						}
++						if (redundant) {
++							Replace(inst, lhs);
++						}
++					}
++				}
+ 			}
+ 			return;
+ 		case ValueOpcode::BitwiseAnd64:
+@@ -1601,14 +1633,30 @@ uint32_t FoldLaneMasks(Program& program) {
+ 
+ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
+ 	std::unordered_set<Inst*> lowered_ancillary;
+-	ValueSetAnalysis          value_sets;
+-	value_sets.known_zeros = GetCodegenOptions().movrel_known_zeros;
+-	auto* sets = GetCodegenOptions().movrel_range ? &value_sets : nullptr;
+-	LaneMaskProjection mask_projection(lowered_ancillary);
+-	for (auto* block: blocks) {
+-		for (auto inst = block->begin(); inst != block->end(); ++inst) {
+-			mask_projection.Fold(*inst, wave_size);
+-			FoldInstruction(*block, inst, lowered_ancillary, sets);
++	const bool                use_sets    = GetCodegenOptions().movrel_range;
++	const bool                known_zeros = GetCodegenOptions().movrel_known_zeros;
++	const int                 max_sweeps  = (use_sets && known_zeros) ? 3 : 1;
++	for (int sweep = 0; sweep < max_sweeps; ++sweep) {
++		ValueSetAnalysis value_sets;
++		value_sets.known_zeros = known_zeros;
++		auto*              sets = use_sets ? &value_sets : nullptr;
++		LaneMaskProjection mask_projection(lowered_ancillary);
++		bool               control_changed = false;
++		for (auto* block: blocks) {
++			for (auto inst = block->begin(); inst != block->end(); ++inst) {
++				const auto before_op = inst->GetOpcode();
++				mask_projection.Fold(*inst, wave_size);
++				FoldInstruction(*block, inst, lowered_ancillary, sets);
++				if (inst->GetOpcode() != before_op &&
++				    (before_op == ValueOpcode::Phi || before_op == ValueOpcode::SelectU1 ||
++				     before_op == ValueOpcode::LogicalAnd || before_op == ValueOpcode::LogicalOr ||
++				     before_op == ValueOpcode::LogicalNot || before_op == ValueOpcode::INotEqual32)) {
++					control_changed = true;
++				}
++			}
++		}
++		if (!control_changed) {
++			break;
+ 		}
+ 	}
+ 	// Normalize retained PHI/select values only after every supported field read has
+diff --git a/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp b/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
+index 3436e4e6..318c012e 100644
+--- a/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
++++ b/src/graphics/shader/recompiler/ir/passes/SrtWalker.cpp
+@@ -2431,21 +2431,21 @@ bool RawReadForm(const ResourcePlan& program, uint32_t memo_index, const Inst& i
+ // The walker's whole operations: served or recorded as one request each while a session runs.
+ 
+ bool SrtWalker::EvaluateDescriptor(uint32_t source, DescriptorValue& result) {
+-	if (m_trace != nullptr) [[unlikely]] {
++	if (m_trace != nullptr) [[likely]] {
+ 		return m_trace->Descriptor(*this, source, result);
+ 	}
+ 	return EvaluateDescriptorImpl(source, result);
+ }
+ 
+ std::span<const uint8_t> SrtWalker::FindActiveSources() {
+-	if (m_trace != nullptr && !m_program.control_flow.empty()) [[unlikely]] {
++	if (m_trace != nullptr && !m_program.control_flow.empty()) [[likely]] {
+ 		return m_trace->Active(*this);
+ 	}
+ 	return FindActiveSourcesImpl();
+ }
+ 
+ bool SrtWalker::RefreshFlatBuffer(std::vector<uint32_t>& flat) {
+-	if (m_trace != nullptr && m_program.srt_plan_complete) [[unlikely]] {
++	if (m_trace != nullptr && m_program.srt_plan_complete) [[likely]] {
+ 		return m_trace->FlatBuffer(*this, flat);
+ 	}
+ 	return RefreshFlatBufferImpl(flat);
+diff --git a/tests/LaneLocalTests.cpp b/tests/LaneLocalTests.cpp
+index 1a7a7892..0f83757e 100644
+--- a/tests/LaneLocalTests.cpp
++++ b/tests/LaneLocalTests.cpp
+@@ -43,11 +43,12 @@ namespace {
+ using namespace Libs::Graphics::ShaderRecompiler;
+ 
+ // "yes" or the reason.
+-std::string Classify(std::span<const uint32_t> code) {
++std::string Classify(std::span<const uint32_t> code,
++                     Libs::Graphics::ShaderType stage = Libs::Graphics::ShaderType::Compute) {
+ 	Decoder::Program decoded;
+ 	Decoder::DecodeProgram(code, decoded);
+ 	std::string reason;
+-	return Frontend::IsWaveLaneLocal(decoded, &reason) ? "yes" : reason;
++	return Frontend::IsWaveLaneLocal(decoded, &reason, nullptr, stage) ? "yes" : reason;
+ }
+ 
+ struct Case {
+@@ -131,17 +132,29 @@ int main(int argc, char** argv) {
+ 		            static_cast<int>(std::size(Cases)));
+ 		return failed == 0 ? 0 : 1;
+ 	}
+-	// (-d first: the decoded programs too.)
+-	const bool dump  = std::string_view(argv[1]) == "-d";
+-	const int  first = dump ? 2 : 1;
+-	int        yes   = 0;
++	// (-d first: the decoded programs too; -s <N>: ShaderType numeric stage.)
++	bool                       dump  = false;
++	Libs::Graphics::ShaderType stage = Libs::Graphics::ShaderType::Compute;
++	int                        first = 1;
++	while (first < argc) {
++		if (std::string_view(argv[first]) == "-d") {
++			dump = true;
++			++first;
++		} else if (std::string_view(argv[first]) == "-s" && first + 1 < argc) {
++			stage = static_cast<Libs::Graphics::ShaderType>(std::atoi(argv[first + 1]));
++			first += 2;
++		} else {
++			break;
++		}
++	}
++	int yes = 0;
+ 	for (int a = first; a < argc; ++a) {
+ 		std::ifstream         file(argv[a], std::ios::binary);
+ 		std::vector<char>     bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+ 		std::vector<uint32_t> code(bytes.size() / 4);
+ 		std::memcpy(code.data(), bytes.data(), code.size() * 4);
+ 		try {
+-			const auto verdict = Classify(code);
++			const auto verdict = Classify(code, stage);
+ 			yes += verdict == "yes" ? 1 : 0;
+ 			std::printf("%s: %s\n", argv[a], verdict.c_str());
+ 			if (dump) {
+-- 
+2.56.1
+

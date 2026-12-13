@@ -1,0 +1,3757 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 13 Dec 2026 18:43:31 +0100
+Subject: [PATCH] linux: GPU barriers RO buffers PSSR FSR4 descriptors and
+ render fast paths
+
+Optimizes read-only depth STORE_OP_NONE, buffer cache RO splits and LRU skip, asymmetric tracking lock, unconditional direct descriptor push, tight push constants, deferred FindBuffer, zero-copy ApplyPreparedDraw, RefreshShaders export mapping skip, and PSSR/FSR4 barrier streamlining.
+---
+ src/graphics/host_gpu/graphicContext.h        |   2 +
+ src/graphics/host_gpu/parkingLock.h           |  41 +++
+ src/graphics/host_gpu/regionManager.h         | 135 ++++++-
+ .../host_gpu/renderer/cache/bufferCache.cpp   | 139 +++++--
+ .../host_gpu/renderer/cache/bufferCache.h     |  19 +-
+ .../host_gpu/renderer/cache/streamBuffer.cpp  |  92 ++++-
+ .../host_gpu/renderer/cache/textureCache.h    |   2 +-
+ .../host_gpu/renderer/commandScheduler.cpp    |  22 +-
+ .../host_gpu/renderer/commandScheduler.h      |   3 +
+ .../host_gpu/renderer/commandStream.h         |   4 +
+ .../host_gpu/renderer/commandStreamReplay.inl | 122 ++++---
+ src/graphics/host_gpu/renderer/context.cpp    | 324 +++++++++++++++--
+ .../host_gpu/renderer/depthRenderTarget.h     |  21 +-
+ src/graphics/host_gpu/renderer/fsr4.cpp       |  25 +-
+ src/graphics/host_gpu/renderer/fsr4.h         |   3 +
+ .../host_gpu/renderer/image/image.cpp         |  16 +-
+ .../renderer/pipeline/descriptors.cpp         | 339 ++++++++++--------
+ .../host_gpu/renderer/pipeline/descriptors.h  |  51 ++-
+ .../renderer/pipeline/pipelineCache.cpp       |   3 +-
+ .../renderer/pipeline/pipelineLibrary.cpp     |  14 +
+ .../renderer/pipeline/pipelineSnapshot.cpp    |  10 +-
+ .../host_gpu/renderer/pipeline/shaders.cpp    |  28 +-
+ .../host_gpu/renderer/pssrUpscale.cpp         |   6 +-
+ src/graphics/host_gpu/renderer/render.h       |  53 ++-
+ .../host_gpu/renderer/renderCompute.cpp       |  52 +--
+ .../host_gpu/renderer/renderContext.cpp       |   2 +
+ src/graphics/host_gpu/renderer/renderDraw.cpp | 188 +++++++---
+ src/graphics/host_gpu/renderer/renderPssr.cpp | 176 +++++----
+ .../presentation/window/vulkanWindow.cpp      |  17 +-
+ 29 files changed, 1425 insertions(+), 484 deletions(-)
+
+diff --git a/src/graphics/host_gpu/graphicContext.h b/src/graphics/host_gpu/graphicContext.h
+index 4be0afda..5e3e6086 100644
+--- a/src/graphics/host_gpu/graphicContext.h
++++ b/src/graphics/host_gpu/graphicContext.h
+@@ -81,6 +81,8 @@ struct GraphicContext {
+ 	bool                               compute_subgroup_size_control_enabled = false;
+ 	// subgroupSizeControl is enabled: the device has more than one subgroup size.
+ 	bool                               subgroup_size_control_enabled         = false;
++	// RADV_PERFTEST=gewave32: varying-subgroup-size vertex shaders run natively at wave32.
++	bool                               ge_wave32_forced                      = false;
+ 	bool                               sample_rate_shading_enabled           = false;
+ 	bool                               precise_occlusion_enabled             = false;
+ 	bool                               shader_image_int64_atomics_enabled    = false;
+diff --git a/src/graphics/host_gpu/parkingLock.h b/src/graphics/host_gpu/parkingLock.h
+index 7134359e..082c03c6 100644
+--- a/src/graphics/host_gpu/parkingLock.h
++++ b/src/graphics/host_gpu/parkingLock.h
+@@ -15,9 +15,46 @@
+ #if defined(_M_X64) || defined(__x86_64__)
+ #include <immintrin.h>
+ #endif
++#if defined(_WIN32)
++#include <windows.h>
++#elif defined(__linux__)
++#include <linux/membarrier.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
+ 
+ namespace Libs::Graphics {
+ 
++// True only on the single CP (GPU) thread while RenderMutex::BecomeOwner() is active.
++inline thread_local bool g_asymmetric_gpu_owner = false;
++
++[[nodiscard]] inline bool AsymmetricLockAvailable() noexcept {
++	static const bool available = [] {
++#if defined(_WIN32) || defined(__linux__)
++		const auto* value = std::getenv("KYTY_RENDER_LOCK_ASYMMETRIC");
++		if (value == nullptr || std::strcmp(value, "1") != 0) {
++			return false;
++		}
++#endif
++#if defined(_WIN32)
++		return true;
++#elif defined(__linux__)
++		return ::syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0;
++#else
++		return false;
++#endif
++	}();
++	return available;
++}
++
++inline void FlushAsymmetricStores() noexcept {
++#if defined(_WIN32)
++	::FlushProcessWriteBuffers();
++#elif defined(__linux__)
++	(void)::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0);
++#endif
++}
++
+ // KYTY_TRACKER_LOCK_PARK=0: the resource-tracking locks (memory tracker regions, texture cache,
+ // page manager regions) spin until they are free, as before.
+ [[nodiscard]] inline bool TrackerLockParkEnabled() {
+@@ -69,6 +106,10 @@ public:
+ 	}
+ 
+ 	void unlock() noexcept {
++		if (!TrackerLockParkEnabled()) [[unlikely]] {
++			m_state.store(0, std::memory_order_release);
++			return;
++		}
+ 		if (m_state.exchange(0, std::memory_order_release) == 2) [[unlikely]] {
+ 			m_state.notify_one();
+ 		}
+diff --git a/src/graphics/host_gpu/regionManager.h b/src/graphics/host_gpu/regionManager.h
+index c2745c25..a7fb7ecc 100644
+--- a/src/graphics/host_gpu/regionManager.h
++++ b/src/graphics/host_gpu/regionManager.h
+@@ -38,39 +38,39 @@ namespace Libs::Graphics {
+ class TrackingSpinLock final {
+ public:
+ 	void lock() noexcept {
+-		const auto thread = CurrentThread();
+-		if (m_owner.load(std::memory_order_relaxed) == thread) {
+-			EXIT("recursive region tracking lock\n");
+-		}
+ 		if (!m_lock.try_lock()) [[unlikely]] {
+-			HangWatchdog::Scope wait("tracker-owner", reinterpret_cast<uint64_t>(this), thread,
+-			                         HangWatchdog::Enabled() ? m_owner.load(std::memory_order_relaxed) : 0);
+-			MemoryStats::Count(MemoryStats::Counter::TrackerLockContended);
+-			if (m_owner.load(std::memory_order_relaxed) == thread) {
+-				EXIT("recursive region tracking lock while contended\n");
+-			}
+-			(void)m_lock.LockContended(Common::RendererBatchEnabled());
++			LockContendedSlow();
+ 		}
+-		m_owner.store(thread, std::memory_order_relaxed);
++		m_owner.store(CurrentThread(), std::memory_order_relaxed);
+ 	}
+ 	// False, without waiting, when another thread holds the lock or this thread already does.
+ 	[[nodiscard]] bool try_lock() noexcept {
+-		const auto thread = CurrentThread();
+-		if (m_owner.load(std::memory_order_relaxed) == thread || !m_lock.try_lock()) {
++		if (!m_lock.try_lock()) {
+ 			return false;
+ 		}
+-		m_owner.store(thread, std::memory_order_relaxed);
++		m_owner.store(CurrentThread(), std::memory_order_relaxed);
+ 		return true;
+ 	}
+ 	void unlock() noexcept {
+-		if (m_owner.load(std::memory_order_relaxed) != CurrentThread()) {
+-			EXIT("region tracking lock released by non-owner\n");
+-		}
+ 		m_owner.store(0, std::memory_order_relaxed);
+ 		m_lock.unlock();
+ 	}
+ 
+ private:
++	[[gnu::noinline]] void LockContendedSlow() noexcept {
++		const auto thread = CurrentThread();
++		if (m_owner.load(std::memory_order_relaxed) == thread) {
++			EXIT("recursive region tracking lock\n");
++		}
++		HangWatchdog::Scope wait("tracker-owner", reinterpret_cast<uint64_t>(this), thread,
++		                         HangWatchdog::Enabled() ? m_owner.load(std::memory_order_relaxed) : 0);
++		MemoryStats::Count(MemoryStats::Counter::TrackerLockContended);
++		if (m_owner.load(std::memory_order_relaxed) == thread) {
++			EXIT("recursive region tracking lock while contended\n");
++		}
++		(void)m_lock.LockContended(Common::RendererBatchEnabled());
++	}
++
+ 	static uint32_t CurrentThread() noexcept {
+ #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+ 		return GetCurrentThreadId();
+@@ -98,6 +98,105 @@ private:
+ 
+ static_assert(std::atomic_uint32_t::is_always_lock_free);
+ 
++// Asymmetric Dekker/membarrier lock for TextureCache::m_lock: the CP (GPU) thread acquires and
++// releases with plain stores (zero LOCK CMPXCHG / LOCK XCHG), while rare non-CP threads (write
++// faults) serialize on m_slow_lock and issue FlushAsymmetricStores() (membarrier PRIVATE_EXPEDITED).
++class AsymmetricTrackingLock final {
++public:
++	AsymmetricTrackingLock() noexcept: m_asymmetric(AsymmetricLockAvailable()) {}
++
++	void lock() noexcept {
++		if (m_asymmetric && g_asymmetric_gpu_owner) [[likely]] {
++			if (m_busy.load(std::memory_order_relaxed) != 0 || m_owner_slow) [[unlikely]] {
++				EXIT("recursive texture cache tracking lock\n");
++			}
++			m_busy.store(1, std::memory_order_relaxed);
++			std::atomic_signal_fence(std::memory_order_seq_cst);
++			if (m_requested.load(std::memory_order_acquire) != 0) [[unlikely]] {
++				OwnerLockSlow();
++			}
++			return;
++		}
++		RequesterLock();
++	}
++
++	void unlock() noexcept {
++		if (m_asymmetric && g_asymmetric_gpu_owner) [[likely]] {
++			if (m_owner_slow) [[unlikely]] {
++				OwnerUnlockSlow();
++				return;
++			}
++			m_busy.store(0, std::memory_order_release);
++			return;
++		}
++		RequesterUnlock();
++	}
++
++	[[nodiscard]] bool try_lock() noexcept {
++		if (m_asymmetric && g_asymmetric_gpu_owner) [[likely]] {
++			if (m_busy.load(std::memory_order_relaxed) != 0 || m_owner_slow) {
++				return false;
++			}
++			m_busy.store(1, std::memory_order_relaxed);
++			std::atomic_signal_fence(std::memory_order_seq_cst);
++			if (m_requested.load(std::memory_order_acquire) != 0) {
++				m_busy.store(0, std::memory_order_release);
++				return false;
++			}
++			return true;
++		}
++		if (!m_slow_lock.try_lock()) {
++			return false;
++		}
++		if (m_asymmetric) {
++			m_requested.store(1, std::memory_order_relaxed);
++			std::atomic_thread_fence(std::memory_order_seq_cst);
++			FlushAsymmetricStores();
++			if (m_busy.load(std::memory_order_acquire) != 0) {
++				m_requested.store(0, std::memory_order_release);
++				m_slow_lock.unlock();
++				return false;
++			}
++		}
++		return true;
++	}
++
++private:
++	[[gnu::noinline]] void OwnerLockSlow() noexcept {
++		m_busy.store(0, std::memory_order_release);
++		m_slow_lock.lock();
++		m_owner_slow = true;
++	}
++	[[gnu::noinline]] void OwnerUnlockSlow() noexcept {
++		m_owner_slow = false;
++		m_slow_lock.unlock();
++	}
++	[[gnu::noinline]] void RequesterLock() noexcept {
++		m_slow_lock.lock();
++		if (!m_asymmetric) {
++			return;
++		}
++		m_requested.store(1, std::memory_order_relaxed);
++		std::atomic_thread_fence(std::memory_order_seq_cst);
++		FlushAsymmetricStores();
++		while (m_busy.load(std::memory_order_acquire) != 0) {
++			TrackerLockRelax();
++		}
++	}
++	[[gnu::noinline]] void RequesterUnlock() noexcept {
++		if (m_asymmetric) {
++			m_requested.store(0, std::memory_order_release);
++		}
++		m_slow_lock.unlock();
++	}
++
++	alignas(64) std::atomic<uint32_t> m_busy {0};
++	bool                              m_owner_slow = false;
++	alignas(64) std::atomic<uint32_t> m_requested {0};
++	bool                              m_asymmetric = false;
++	TrackingSpinLock                  m_slow_lock;
++};
++
+ class RegionManager final {
+ public:
+ 	RegionManager(PageManager& page_manager, uint64_t cpu_addr)
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index 84e64236..f5944be9 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -4076,14 +4076,41 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBinding(uint64_t vaddr, uint
+ 	return result;
+ }
+ 
++std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingFast(uint64_t vaddr, uint64_t size,
++                                                                BufferId id, uint64_t& epoch,
++                                                                uint64_t& tick,
++                                                                uint64_t& bda_epoch) {
++	if (!CommitStats::StepsEnabled()) [[likely]] {
++		return ObtainReadBindingCore(vaddr, size, id, epoch, tick, bda_epoch);
++	}
++	m_last_read_hit   = false;
++	const auto start  = CommitStats::Now();
++	const auto result = ObtainReadBindingCore(vaddr, size, id, epoch, tick, bda_epoch);
++	const bool hit    = m_last_read_hit;
++	CommitStats::AddSub(hit ? CommitStats::Sub::ReadHit : CommitStats::Sub::ReadMiss,
++	                    CommitStats::Now() - start);
++	CommitStats::AddItems(hit ? CommitStats::Item::ReadHits : CommitStats::Item::ReadMisses, 1);
++	return result;
++}
++
+ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr, uint64_t size,
+                                                                 BufferId id) {
++	uint64_t epoch     = SyncEpoch::Current();
++	uint64_t tick      = m_scheduler.CurrentTick();
++	uint64_t bda_epoch = m_bda_structure_epoch.load(std::memory_order_acquire);
++	return ObtainReadBindingCore(vaddr, size, id, epoch, tick, bda_epoch);
++}
++
++std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingCore(uint64_t vaddr, uint64_t size,
++                                                                BufferId id, uint64_t& epoch,
++                                                                uint64_t& tick,
++                                                                uint64_t& bda_epoch) {
+ 	// KYTY_BINDING_EPOCH_MEMO (bufferCache.h).
+ 	// KYTY_CP_BINDING_MEMO_PREFETCH (default off, live): issue the read hint before the tracker
+ 	// query, so its region/serial loads can overlap the random memo-line fetch. This is a CPU cache
+ 	// hint only: every key, signature, epoch, tick and structure check below still runs.
+ 	m_binding_hot_enabled = g_binding_hot_memo.On();
+-	if (m_binding_hot_enabled) {
++	if (m_binding_hot_enabled) [[unlikely]] {
+ 		const auto generation = g_binding_hot_generation.load(std::memory_order_relaxed);
+ 		if (generation == UINT64_MAX || m_binding_hot_generation != generation) {
+ 			for (auto& entry: m_binding_hot_memo) {
+@@ -4092,12 +4119,19 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 			m_binding_hot_generation = generation;
+ 		}
+ 	}
+-	auto& full = BindingMemoSlot(vaddr, size);
+-	auto& hot  = BindingHotMemoSlot(vaddr, size);
+-	const bool hot_key = m_binding_hot_enabled && hot.kind != BindingMemoKind::Empty &&
+-	                     hot.vaddr == vaddr && hot.size == size;
+-	auto& memo = hot_key ? hot : full;
+-	if (!hot_key && g_binding_memo_prefetch.On()) {
++	const uint64_t hash    = BindingMemoHash(vaddr, size);
++	auto&          full    = BindingMemoSlotAt(hash);
++	BindingMemo*   matched = &full;
++	bool           hot_key = false;
++	if (m_binding_hot_enabled) [[unlikely]] {
++		auto& hot = m_binding_hot_memo[static_cast<size_t>(hash >> 58u)];
++		if (hot.kind != BindingMemoKind::Empty && hot.vaddr == vaddr && hot.size == size) {
++			matched = &hot;
++			hot_key = true;
++		}
++	}
++	auto& memo = *matched;
++	if (!hot_key && g_binding_memo_prefetch.On()) [[unlikely]] {
+ #if defined(__clang__) || defined(__GNUC__)
+ 		__builtin_prefetch(&memo, 0, 3);
+ #elif defined(_M_X64) || defined(_M_IX86)
+@@ -4105,12 +4139,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ #endif
+ 	}
+ 	const auto sig_start = CommitStats::StepsEnabled() ? CommitStats::Now() : 0;
+-	const auto epoch  = SyncEpoch::Current();
+ 	const auto before = m_memory_tracker.RangeSignature(vaddr, size);
+ 	if (sig_start != 0) {
+ 		CommitStats::AddSub(CommitStats::Sub::ReadSig, CommitStats::Now() - sig_start);
+ 	}
+-	const bool key    = memo.kind != BindingMemoKind::Empty && memo.vaddr == vaddr && memo.size == size;
++	const bool key = memo.kind != BindingMemoKind::Empty && memo.vaddr == vaddr && memo.size == size;
+ 	BindingMemoStats* stats = nullptr;
+ 	if (BindingMemoStatsEnabled()) [[unlikely]] {
+ 		stats = &GetBindingMemoStats();
+@@ -4137,8 +4170,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 		}
+ 		BufferLookupStats::AddMiss(LookupMiss::Signature);
+ 	} else if (const bool stream = memo.kind == BindingMemoKind::Stream;
+-	           memo.guard != (stream ? m_scheduler.CurrentTick()
+-	                                 : m_bda_structure_epoch.load(std::memory_order_acquire))) {
++	           memo.guard != (stream ? tick : bda_epoch)) {
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoMissGuard);
+ 		if (stats != nullptr) {
+ 			stats->guard++;
+@@ -4211,11 +4243,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 		}
+ 		if (memo.epoch == epoch) {
+ 			m_last_read_hit = true;
+-			if (m_binding_hot_enabled) {
++			if (m_binding_hot_enabled) [[unlikely]] {
+ 				if (hot_key) {
+ 					m_binding_memo_totals.hot_hits++;
+ 				} else {
+-					hot = memo;
++					m_binding_hot_memo[static_cast<size_t>(hash >> 58u)] = memo;
+ 				}
+ 			}
+ 			std::pair<Buffer*, uint64_t> hit {nullptr, memo.offset};
+@@ -4246,15 +4278,27 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 				}
+ 				BufferLookupStats::SetOutcome(cross ? LookupOutcome::MemoCross : LookupOutcome::MemoHit);
+ 			}
+-			if (m_binding_memo_verify != 0) {
++			if (m_binding_memo_verify != 0) [[unlikely]] {
+ 				const auto copy = memo;
+-				return VerifyBindingHit(copy, hit, id, cross);
++				if (IsBufferInvalid(id)) {
++					id = FindBuffer(vaddr, size);
++				}
++				const auto verified = VerifyBindingHit(copy, hit, id, cross);
++				epoch               = SyncEpoch::Current();
++				tick                = m_scheduler.CurrentTick();
++				bda_epoch           = m_bda_structure_epoch.load(std::memory_order_acquire);
++				return verified;
+ 			}
+ 			return hit;
+ 		}
+ 	}
+ 	if (std::pair<Buffer*, uint64_t> lean {};
+ 	    g_binding_lean_miss.On() && TryLeanReadMiss(vaddr, size, epoch, before, id, lean)) {
++		if (g_binding_lean_miss.Get() >= 2) [[unlikely]] {
++			epoch     = SyncEpoch::Current();
++			tick      = m_scheduler.CurrentTick();
++			bda_epoch = m_bda_structure_epoch.load(std::memory_order_acquire);
++		}
+ 		return lean;
+ 	}
+ 	BufferId                     obtained {};
+@@ -4269,13 +4313,25 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReadBindingMemo(uint64_t vaddr,
+ 	                                                               : LookupOutcome::MissCached);
+ 	const BufferLookupStats::PartScope record_scope(BufferLookupStats::Part::ReadRecord);
+ 	RecordBinding(vaddr, size, epoch, before, result, obtained);
++	epoch     = SyncEpoch::Current();
++	tick      = m_scheduler.CurrentTick();
++	bda_epoch = m_bda_structure_epoch.load(std::memory_order_acquire);
+ 	return result;
+ }
+ 
+ bool BufferCache::TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch, uint64_t before,
+                                   BufferId id, std::pair<Buffer*, uint64_t>& result) {
+-	if (before == 0 || !m_relaxed_queries || IsBufferInvalid(id) ||
+-	    !m_slot_buffers[id].IsInBounds(vaddr, size)) {
++	if (before == 0 || !m_relaxed_queries) {
++		return false;
++	}
++	if (IsBufferInvalid(id)) {
++		const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
++		if (owner == nullptr || !*owner) {
++			return false;
++		}
++		id = *owner;
++	}
++	if (!m_slot_buffers[id].IsInBounds(vaddr, size)) {
+ 		return false;
+ 	}
+ 	const BufferLookupStats::PartScope lean_scope(BufferLookupStats::Part::ReadNow);
+@@ -4332,9 +4388,10 @@ bool BufferCache::TryLeanReadMiss(uint64_t vaddr, uint64_t size, uint64_t epoch,
+ 	entry.buffer    = &buffer;
+ 	entry.touched   = m_gc_tick;
+ 	entry.kind      = BindingMemoKind::Cached;
+-	BindingMemoSlot(vaddr, size) = entry;
+-	if (m_binding_hot_enabled) {
+-		BindingHotMemoSlot(vaddr, size) = entry;
++	const uint64_t hash = BindingMemoHash(vaddr, size);
++	BindingMemoSlotAt(hash) = entry;
++	if (m_binding_hot_enabled) [[unlikely]] {
++		m_binding_hot_memo[static_cast<size_t>(hash >> 58u)] = entry;
+ 	}
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoRecords);
+ 	m_binding_memo_totals.records++;
+@@ -4383,9 +4440,10 @@ void BufferCache::RecordBinding(uint64_t vaddr, uint64_t size, uint64_t epoch, u
+ 		entry.touched   = m_gc_tick;
+ 		entry.kind      = BindingMemoKind::Cached;
+ 	}
+-	BindingMemoSlot(vaddr, size) = entry;
+-	if (m_binding_hot_enabled) {
+-		BindingHotMemoSlot(vaddr, size) = entry;
++	const uint64_t hash = BindingMemoHash(vaddr, size);
++	BindingMemoSlotAt(hash) = entry;
++	if (m_binding_hot_enabled) [[unlikely]] {
++		m_binding_hot_memo[static_cast<size_t>(hash >> 58u)] = entry;
+ 	}
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::BindingEpochMemoRecords);
+ 	m_binding_memo_totals.records++;
+@@ -4627,6 +4685,15 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferNow(uint64_t vaddr, uint64
+ 			stream = decide();
+ 		}
+ 		if (stream) {
++			if (IsBufferInvalid(id)) {
++				// Preserve first-touch registration when FindBuffers deferred FindBuffer: if no
++				// cache buffer covers this small range yet, register it once so BDA/sync can
++				// promote static constant/material pages out of perpetual CPU-dirty streaming.
++				const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
++				if (owner == nullptr || !*owner || !m_slot_buffers[*owner].IsInBounds(vaddr, size)) {
++					(void)FindBuffer(vaddr, size);
++				}
++			}
+ 			const auto alignment = std::max<uint64_t>(
+ 			    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
+ 			auto [mapped, offset] = m_stream_buffer.Map(size, alignment, false);
+@@ -4835,8 +4902,32 @@ bool BufferCache::TryWriteDataGpu(uint64_t vaddr, const uint32_t* data, uint64_t
+ 	if (preserve_images) {
+ 		m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
+ 	}
+-	auto& command         = m_scheduler.Current();
++	auto& command = m_scheduler.Current();
+ 	command.EndRendering();
++	if (BarrierBatchEnabled()) {
++		vk::BufferMemoryBarrier2 before2 {};
++		before2.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
++		before2.srcAccessMask       = vk::AccessFlagBits2::eMemoryRead |
++		                              vk::AccessFlagBits2::eMemoryWrite;
++		before2.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
++		before2.dstAccessMask       = vk::AccessFlagBits2::eTransferWrite;
++		before2.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++		before2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++		before2.buffer              = buffer->Handle();
++		before2.offset              = offset;
++		before2.size                = size;
++		command.RequestBufferBarrier(before2, BarrierOrigin::Upload);
++		const auto native = command.Handle();
++		native.updateBuffer(buffer->Handle(), offset, size, data);
++		vk::BufferMemoryBarrier2 after2 = before2;
++		after2.srcStageMask             = vk::PipelineStageFlagBits2::eTransfer;
++		after2.srcAccessMask            = vk::AccessFlagBits2::eTransferWrite;
++		after2.dstStageMask             = vk::PipelineStageFlagBits2::eAllCommands;
++		after2.dstAccessMask            = vk::AccessFlagBits2::eMemoryRead |
++		                                  vk::AccessFlagBits2::eMemoryWrite;
++		command.RequestBufferBarrier(after2, BarrierOrigin::Upload);
++		return true;
++	}
+ 	const auto              native = command.Handle();
+ 	vk::BufferMemoryBarrier before {};
+ 	before.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index c00099be..6e03e60e 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -157,6 +157,17 @@ public:
+ 	[[nodiscard]] bool TakeEagerFlushRequest(bool in_rendering);
+ 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
+ 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
++	static constexpr uint64_t ReadBindingMemoMaxSize = uint64_t {1} << 32u;
++	[[nodiscard]] bool HasReadBindingMemo() const noexcept { return m_binding_memo != nullptr; }
++	[[nodiscard]] uint64_t CurrentBdaStructureEpoch() const noexcept {
++		return m_bda_structure_epoch.load(std::memory_order_acquire);
++	}
++	// GPU-thread fast-path for plain read-only bindings (RebindBuffers): skips scheduler/thread
++	// re-validation and reuses per-stage hoisted epoch/tick/bda_epoch on memo hits, refreshing
++	// them automatically on any miss.
++	[[nodiscard]] std::pair<Buffer*, uint64_t>
++	ObtainReadBindingFast(uint64_t vaddr, uint64_t size, BufferId id, uint64_t& epoch,
++	                      uint64_t& tick, uint64_t& bda_epoch);
+ 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
+ 	                                                        bool     is_written,
+ 	                                                        bool     is_texel_buffer = false,
+@@ -522,15 +533,17 @@ private:
+ 	static_assert(sizeof(BindingMemo) == 64);
+ 	static constexpr uint64_t BindingMemoMaxSize = uint64_t {1} << 32u;
+ 	static constexpr size_t BindingMemoSlots = 2048;
+-	// KYTY_CP_COMMIT=bindslots: 32,768 slots, indexed by the hash's top 15 bits (11 above).
++	// KYTY_CP_COMMIT=bindslots: 32,768 slots (2 MiB, single 64-byte cache line per lookup).
+ 	static constexpr size_t BindingMemoSlotsLarge = 32768;
+ 	static uint64_t BindingMemoHash(uint64_t vaddr, uint64_t size) noexcept {
+ 		return (vaddr >> 4u) * 0x9e3779b97f4a7c15ull ^ size * 0xc2b2ae3d27d4eb4full;
+ 	}
+-	[[nodiscard]] BindingMemo& BindingMemoSlot(uint64_t vaddr, uint64_t size) noexcept {
+-		const auto hash = BindingMemoHash(vaddr, size);
++	[[nodiscard]] BindingMemo& BindingMemoSlotAt(uint64_t hash) noexcept {
+ 		return m_binding_memo[static_cast<size_t>(hash >> m_binding_memo_shift)];
+ 	}
++	[[nodiscard]] std::pair<Buffer*, uint64_t>
++	ObtainReadBindingCore(uint64_t vaddr, uint64_t size, BufferId id, uint64_t& epoch,
++	                      uint64_t& tick, uint64_t& bda_epoch);
+ 	// KYTY_CP_BINDING_HOT_MEMO (default off, live): a 4 KiB front tier for recent binding memos.
+ 	// Copies carry exactly the main memo's certificates. Its hash prefix is shorter than either
+ 	// main table's: a main-slot collision is also a hot-slot collision, and records mirror both.
+diff --git a/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp b/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+index 5955a30b..cc791c0f 100644
+--- a/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
++++ b/src/graphics/host_gpu/renderer/cache/streamBuffer.cpp
+@@ -169,6 +169,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
+ 		    debug_fail_after.load(std::memory_order_relaxed) > 0) {
+ 			debug_fail_after.fetch_sub(1, std::memory_order_relaxed);
+ 		}
++		if (with_bda) {
++			return static_cast<vk::Result>(vmaCreateBufferWithAlignment(
++			    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
++			    &allocation_info, 16u, &native_buffer, &m_allocation, &allocation_result));
++		}
+ 		return static_cast<vk::Result>(vmaCreateBuffer(
+ 		    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
+ 		    &native_buffer, &m_allocation, &allocation_result));
+@@ -231,7 +236,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
+ 		vk::BufferDeviceAddressInfo address_info {};
+ 		address_info.buffer = m_buffer;
+ 		m_device_address    = graphics.device.getBufferAddress(address_info);
+-		EXIT_IF(m_device_address == 0);
++		EXIT_IF(m_device_address == 0 || (m_device_address & 15u) != 0);
+ 	}
+ 
+ 	VkMemoryPropertyFlags properties = 0;
+@@ -339,12 +344,68 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
+ 		EXIT("Buffer: overlapping self-copy\n");
+ 	}
+ 	command.EndRendering();
++	const auto host_access = vk::AccessFlagBits::eHostRead | vk::AccessFlagBits::eHostWrite;
++	if (BarrierBatchEnabled()) {
++		const auto make_barrier2 = [](vk::Buffer buf, uint64_t off, uint64_t sz,
++		                              vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_acc,
++		                              vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_acc) {
++			vk::BufferMemoryBarrier2 b {};
++			b.srcStageMask        = src_stage;
++			b.srcAccessMask       = src_acc;
++			b.dstStageMask        = dst_stage;
++			b.dstAccessMask       = dst_acc;
++			b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++			b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++			b.buffer              = buf;
++			b.offset              = off;
++			b.size                = sz;
++			return b;
++		};
++		auto before_stage = vk::PipelineStageFlags2 {vk::PipelineStageFlagBits2::eAllCommands};
++		if (static_cast<bool>((source_before | destination_before) & host_access)) {
++			before_stage |= vk::PipelineStageFlagBits2::eHost;
++		}
++		command.RequestBufferBarrier(
++		    make_barrier2(source.Handle(), source_offset, size, before_stage,
++		                  vk::AccessFlags2(static_cast<VkAccessFlags2>(VkAccessFlags(source_before))),
++		                  vk::PipelineStageFlagBits2::eTransfer,
++		                  vk::AccessFlagBits2::eTransferRead),
++		    BarrierOrigin::Upload);
++		command.RequestBufferBarrier(
++		    make_barrier2(Handle(), destination_offset, size, before_stage,
++		                  vk::AccessFlags2(
++		                      static_cast<VkAccessFlags2>(VkAccessFlags(destination_before))),
++		                  vk::PipelineStageFlagBits2::eTransfer,
++		                  vk::AccessFlagBits2::eTransferWrite),
++		    BarrierOrigin::Upload);
++		const auto           native = command.HelperSink();
++		const vk::BufferCopy copy {source_offset, destination_offset, size};
++		native.copyBuffer(source.Handle(), Handle(), 1, &copy);
++		MarkContentWritten();
++		auto after_stage = vk::PipelineStageFlags2 {vk::PipelineStageFlagBits2::eAllCommands};
++		if (static_cast<bool>((source_after | destination_after) & host_access)) {
++			after_stage |= vk::PipelineStageFlagBits2::eHost;
++		}
++		command.RequestBufferBarrier(
++		    make_barrier2(source.Handle(), source_offset, size,
++		                  vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead,
++		                  after_stage,
++		                  vk::AccessFlags2(static_cast<VkAccessFlags2>(VkAccessFlags(source_after)))),
++		    BarrierOrigin::Upload);
++		command.RequestBufferBarrier(
++		    make_barrier2(Handle(), destination_offset, size,
++		                  vk::PipelineStageFlagBits2::eTransfer,
++		                  vk::AccessFlagBits2::eTransferWrite, after_stage,
++		                  vk::AccessFlags2(
++		                      static_cast<VkAccessFlags2>(VkAccessFlags(destination_after)))),
++		    BarrierOrigin::Upload);
++		return;
++	}
+ 	const vk::BufferMemoryBarrier before[] = {
+ 	    source.Barrier(source_offset, size, source_before, vk::AccessFlagBits::eTransferRead),
+ 	    Barrier(destination_offset, size, destination_before, vk::AccessFlagBits::eTransferWrite),
+ 	};
+-	const auto host_access  = vk::AccessFlagBits::eHostRead | vk::AccessFlagBits::eHostWrite;
+-	auto       before_stage = vk::PipelineStageFlags {vk::PipelineStageFlagBits::eAllCommands};
++	auto before_stage = vk::PipelineStageFlags {vk::PipelineStageFlagBits::eAllCommands};
+ 	if (static_cast<bool>((source_before | destination_before) & host_access)) {
+ 		before_stage |= vk::PipelineStageFlagBits::eHost;
+ 	}
+@@ -373,6 +434,31 @@ void Buffer::Fill(uint64_t offset, uint64_t size, uint32_t value) {
+ 	}
+ 	auto& command = Scheduler().Current();
+ 	command.EndRendering();
++	if (BarrierBatchEnabled()) {
++		vk::BufferMemoryBarrier2 before2 {};
++		before2.srcStageMask        = vk::PipelineStageFlagBits2::eAllCommands;
++		before2.srcAccessMask       = vk::AccessFlagBits2::eMemoryRead |
++		                              vk::AccessFlagBits2::eMemoryWrite;
++		before2.dstStageMask        = vk::PipelineStageFlagBits2::eTransfer;
++		before2.dstAccessMask       = vk::AccessFlagBits2::eTransferWrite;
++		before2.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++		before2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++		before2.buffer              = Handle();
++		before2.offset              = offset;
++		before2.size                = size;
++		command.RequestBufferBarrier(before2, BarrierOrigin::Upload);
++		const auto native = command.HelperSink();
++		native.fillBuffer(Handle(), offset, size, value);
++		MarkContentWritten();
++		vk::BufferMemoryBarrier2 after2 = before2;
++		after2.srcStageMask             = vk::PipelineStageFlagBits2::eTransfer;
++		after2.srcAccessMask            = vk::AccessFlagBits2::eTransferWrite;
++		after2.dstStageMask             = vk::PipelineStageFlagBits2::eAllCommands;
++		after2.dstAccessMask            = vk::AccessFlagBits2::eMemoryRead |
++		                                  vk::AccessFlagBits2::eMemoryWrite;
++		command.RequestBufferBarrier(after2, BarrierOrigin::Upload);
++		return;
++	}
+ 	const auto before =
+ 	    Barrier(offset, size, vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
+ 	            vk::AccessFlagBits::eTransferWrite);
+diff --git a/src/graphics/host_gpu/renderer/cache/textureCache.h b/src/graphics/host_gpu/renderer/cache/textureCache.h
+index 9aab5144..f1d76351 100644
+--- a/src/graphics/host_gpu/renderer/cache/textureCache.h
++++ b/src/graphics/host_gpu/renderer/cache/textureCache.h
+@@ -578,7 +578,7 @@ private:
+ 
+ 	GraphicContext&                                   m_graphics;
+ 	CommandScheduler&                                 m_scheduler;
+-	TrackingSpinLock                                  m_lock;
++	AsymmetricTrackingLock                            m_lock;
+ 	PageManager&                                      m_page_manager;
+ 	BlitHelper                                        m_blit_helper;
+ 	TileManager                                       m_tiler;
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.cpp b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+index f86d3b5c..00f0ad9f 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.cpp
++++ b/src/graphics/host_gpu/renderer/commandScheduler.cpp
+@@ -321,14 +321,9 @@ static uint64_t PendingRefreshIntervalNs() {
+ 
+ void CommandScheduler::PopOperations(bool wait_for_priority) {
+ 	if (Common::RendererBatchEnabled()) {
+-		uint64_t first_tick = 0;
+-		{
+-			std::lock_guard lock(m_operation_mutex);
+-			if (m_pending_operations.empty()) return;
+-			first_tick = m_pending_operations.front().tick;
+-		}
+-		// A callback on the recording tick cannot have completed. Known completed
+-		// ticks need no driver query; explicit waits and allocation paths still refresh.
++		const uint64_t first_tick = m_pending_first_tick.load(std::memory_order_acquire);
++		// Empty (UINT64_MAX) or callback on the recording tick (cannot have completed yet).
++		// Known completed ticks need no driver query; explicit waits and allocation paths still refresh.
+ 		if (first_tick >= CurrentTick()) return;
+ 		if (!m_master.IsFree(first_tick)) {
+ 			if (const auto interval = PendingRefreshIntervalNs(); interval != 0 && !wait_for_priority) {
+@@ -363,6 +358,9 @@ void CommandScheduler::PopOperations(bool wait_for_priority) {
+ 			}
+ 			operation = std::move(m_pending_operations.front());
+ 			m_pending_operations.pop();
++			m_pending_first_tick.store(
++			    m_pending_operations.empty() ? UINT64_MAX : m_pending_operations.front().tick,
++			    std::memory_order_release);
+ 		}
+ 		if (wait_for_priority) {
+ 			WaitPriorityOperations(operation.tick);
+@@ -384,7 +382,12 @@ void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation)
+ 		if (Profiler::AggregateEnabled()) {
+ 			m_diagnostic_generic_completion = true;
+ 		}
+-		m_pending_operations.push({std::move(operation), CurrentTick()});
++		const auto tick      = CurrentTick();
++		const bool was_empty = m_pending_operations.empty();
++		m_pending_operations.push({std::move(operation), tick});
++		if (was_empty) {
++			m_pending_first_tick.store(tick, std::memory_order_release);
++		}
+ 		return;
+ 	}
+ 	if (g_deferred_callback_scheduler == this) {
+@@ -454,6 +457,7 @@ void CommandScheduler::SetProgressHook(ProgressHook hook, void* context) {
+ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
+ 	// It blocks on the operation queue and on the timeline semaphore; the CP waits for it
+ 	// (WaitPriorityOperations) and so does the guest (end-of-pipe interrupts, flips, readbacks).
++	Common::PlaceCurrentThread(Common::ThreadRole::Host);
+ 	Common::RaiseServiceThreadPriority();
+ 	const bool batched         = PriorityWakeupsBatched();
+ 	bool       has_previous    = false;
+diff --git a/src/graphics/host_gpu/renderer/commandScheduler.h b/src/graphics/host_gpu/renderer/commandScheduler.h
+index aee1ceaa..f3096b71 100644
+--- a/src/graphics/host_gpu/renderer/commandScheduler.h
++++ b/src/graphics/host_gpu/renderer/commandScheduler.h
+@@ -192,6 +192,9 @@ private:
+ 	std::queue<PendingOperation> m_pending_operations;
+ 	std::queue<PendingOperation> m_priority_operations;
+ 	std::mutex                   m_operation_mutex;
++	// Front tick of m_pending_operations (UINT64_MAX when empty), updated under m_operation_mutex
++	// so PopOperations skips the lock when empty or still on CurrentTick().
++	std::atomic<uint64_t>        m_pending_first_tick {UINT64_MAX};
+ 	std::condition_variable      m_operation_available;
+ 	// The completion runner sleeps on its own condition, so a push can wake exactly it.
+ 	std::condition_variable      m_priority_available;
+diff --git a/src/graphics/host_gpu/renderer/commandStream.h b/src/graphics/host_gpu/renderer/commandStream.h
+index 45c02a9c..72becf20 100644
+--- a/src/graphics/host_gpu/renderer/commandStream.h
++++ b/src/graphics/host_gpu/renderer/commandStream.h
+@@ -571,6 +571,10 @@ public:
+ 	void Advance(uint32_t bytes) noexcept { m_read += bytes; }
+ 	// Publishes the consumed position and wakes a producer waiting for it.
+ 	void                   Release(WaitStats& stats) noexcept;
++	[[nodiscard]] bool     HasBuffered() const noexcept { return m_read != m_published_cache; }
++	[[nodiscard]] bool     ProducerWaiting() const noexcept {
++		return m_producer_waiting.load(std::memory_order_relaxed) != 0;
++	}
+ 	[[nodiscard]] uint64_t ReadPosition() const noexcept { return m_read; }
+ 	// Waits until something is published (spin, then park) or `stop` is set. Returns false on
+ 	// stop with nothing left to read.
+diff --git a/src/graphics/host_gpu/renderer/commandStreamReplay.inl b/src/graphics/host_gpu/renderer/commandStreamReplay.inl
+index f508e87b..c74c4337 100644
+--- a/src/graphics/host_gpu/renderer/commandStreamReplay.inl
++++ b/src/graphics/host_gpu/renderer/commandStreamReplay.inl
+@@ -49,10 +49,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 	// Compares the producer's hash of its original arguments with this side's hash of the
+ 	// arguments passed to the executor, and the sequence number; folds the packet into the
+ 	// command-buffer digest.
+-	const auto check = [&](uint64_t hash) {
+-		if (verify == nullptr) {
+-			return;
+-		}
++	const auto check_impl = [&](uint64_t hash) {
+ 		state.checks++;
+ 		if (verify->sequence != state.sequence + 1) {
+ 			state.mismatches++;
+@@ -77,6 +74,12 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 		state.cb_digest = FoldDigest(state.cb_digest, op, hash);
+ 		state.cb_packets++;
+ 	};
++#define KYTY_REPLAY_CHECK(expr) \
++	do { \
++		if (verify != nullptr) [[unlikely]] { \
++			check_impl(expr); \
++		} \
++	} while (0)
+ 
+ 	if (site != nullptr) {
+ 		exec.EnterSite(site->site, site->scope);
+@@ -86,7 +89,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 		case Op::Count: EXIT("CommandStream: unexpected packet %u\n", static_cast<uint32_t>(op));
+ 		case Op::DrainMarker: {
+ 			const auto& p = reader.Get<DrainMarkerPacket>();
+-			check(VerifyHash::DrainMarker(p.serial));
++			KYTY_REPLAY_CHECK(VerifyHash::DrainMarker(p.serial));
+ 			exec.DrainMarker(p.serial);
+ 			break;
+ 		}
+@@ -94,7 +97,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			const auto& p    = reader.Get<BeginPacket>();
+ 			state.cb_digest  = 0;
+ 			state.cb_packets = 0;
+-			check(VerifyHash::Begin(p.command, p.tick));
++			KYTY_REPLAY_CHECK(VerifyHash::Begin(p.command, p.tick));
+ 			exec.Begin(p);
+ 			break;
+ 		}
+@@ -108,7 +111,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 					            state.cb_digest);
+ 				}
+ 			}
+-			check(VerifyHash::Submit(p));
++			KYTY_REPLAY_CHECK(VerifyHash::Submit(p));
+ 			exec.Submit(p);
+ 			break;
+ 		}
+@@ -128,12 +131,12 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			info.pColorAttachments    = colors;
+ 			info.pDepthAttachment     = depth;
+ 			info.pStencilAttachment   = stencil;
+-			check(VerifyHash::BeginRendering(info));
++			KYTY_REPLAY_CHECK(VerifyHash::BeginRendering(info));
+ 			exec.beginRendering(info);
+ 			break;
+ 		}
+ 		case Op::EndRendering: {
+-			check(VerifyHash::EndRendering());
++			KYTY_REPLAY_CHECK(VerifyHash::EndRendering());
+ 			exec.endRendering();
+ 			break;
+ 		}
+@@ -147,7 +150,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			info.pBufferMemoryBarriers = reader.GetArray<vk::BufferMemoryBarrier2>(p.buffer_count);
+ 			info.imageMemoryBarrierCount = p.image_count;
+ 			info.pImageMemoryBarriers    = reader.GetArray<vk::ImageMemoryBarrier2>(p.image_count);
+-			check(VerifyHash::PipelineBarrier2(info));
++			KYTY_REPLAY_CHECK(VerifyHash::PipelineBarrier2(info));
+ 			exec.pipelineBarrier2(info);
+ 			break;
+ 		}
+@@ -156,7 +159,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			const auto* memory  = reader.GetArray<vk::MemoryBarrier>(p.memory_count);
+ 			const auto* buffers = reader.GetArray<vk::BufferMemoryBarrier>(p.buffer_count);
+ 			const auto* images  = reader.GetArray<vk::ImageMemoryBarrier>(p.image_count);
+-			check(VerifyHash::PipelineBarrier(p.src_stages, p.dst_stages, p.flags, p.memory_count,
++			KYTY_REPLAY_CHECK(VerifyHash::PipelineBarrier(p.src_stages, p.dst_stages, p.flags, p.memory_count,
+ 			                                  memory, p.buffer_count, buffers, p.image_count,
+ 			                                  images));
+ 			exec.pipelineBarrier(p.src_stages, p.dst_stages, p.flags, p.memory_count, memory,
+@@ -166,14 +169,14 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 		case Op::CopyBuffer: {
+ 			const auto& p       = reader.Get<CopyBufferPacket>();
+ 			const auto* regions = reader.GetArray<vk::BufferCopy>(p.count);
+-			check(VerifyHash::CopyBuffer(p.source, p.destination, p.count, regions));
++			KYTY_REPLAY_CHECK(VerifyHash::CopyBuffer(p.source, p.destination, p.count, regions));
+ 			exec.copyBuffer(p.source, p.destination, p.count, regions);
+ 			break;
+ 		}
+ 		case Op::CopyBufferToImage: {
+ 			const auto& p       = reader.Get<CopyBufferToImagePacket>();
+ 			const auto* regions = reader.GetArray<vk::BufferImageCopy>(p.count);
+-			check(
++			KYTY_REPLAY_CHECK(
+ 			    VerifyHash::CopyBufferToImage(p.source, p.destination, p.layout, p.count, regions));
+ 			exec.copyBufferToImage(p.source, p.destination, p.layout, p.count, regions);
+ 			break;
+@@ -181,7 +184,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 		case Op::CopyImageToBuffer: {
+ 			const auto& p       = reader.Get<CopyImageToBufferPacket>();
+ 			const auto* regions = reader.GetArray<vk::BufferImageCopy>(p.count);
+-			check(
++			KYTY_REPLAY_CHECK(
+ 			    VerifyHash::CopyImageToBuffer(p.source, p.layout, p.destination, p.count, regions));
+ 			exec.copyImageToBuffer(p.source, p.layout, p.destination, p.count, regions);
+ 			break;
+@@ -189,7 +192,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 		case Op::CopyImage: {
+ 			const auto& p       = reader.Get<CopyImagePacket>();
+ 			const auto* regions = reader.GetArray<vk::ImageCopy>(p.count);
+-			check(VerifyHash::CopyImage(p.source, p.source_layout, p.destination,
++			KYTY_REPLAY_CHECK(VerifyHash::CopyImage(p.source, p.source_layout, p.destination,
+ 			                            p.destination_layout, p.count, regions));
+ 			exec.copyImage(p.source, p.source_layout, p.destination, p.destination_layout, p.count,
+ 			               regions);
+@@ -197,13 +200,13 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 		}
+ 		case Op::FillBuffer: {
+ 			const auto& p = reader.Get<FillBufferPacket>();
+-			check(VerifyHash::FillBuffer(p.buffer, p.offset, p.size, p.value));
++			KYTY_REPLAY_CHECK(VerifyHash::FillBuffer(p.buffer, p.offset, p.size, p.value));
+ 			exec.fillBuffer(p.buffer, p.offset, p.size, p.value);
+ 			break;
+ 		}
+ 		case Op::BindPipeline: {
+ 			const auto& p = reader.Get<BindPipelinePacket>();
+-			check(VerifyHash::BindPipeline(p.point, p.pipeline));
++			KYTY_REPLAY_CHECK(VerifyHash::BindPipeline(p.point, p.pipeline));
+ 			exec.bindPipeline(p.point, p.pipeline);
+ 			break;
+ 		}
+@@ -211,7 +214,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			const auto& p       = reader.Get<BindDescriptorSetsPacket>();
+ 			const auto* sets    = reader.GetArray<vk::DescriptorSet>(p.set_count);
+ 			const auto* offsets = reader.GetArray<uint32_t>(p.dynamic_count);
+-			check(VerifyHash::BindDescriptorSets(p.point, p.layout, p.first_set, p.set_count, sets,
++			KYTY_REPLAY_CHECK(VerifyHash::BindDescriptorSets(p.point, p.layout, p.first_set, p.set_count, sets,
+ 			                                     p.dynamic_count, offsets));
+ 			exec.bindDescriptorSets(p.point, p.layout, p.first_set, p.set_count, sets,
+ 			                        p.dynamic_count, offsets);
+@@ -223,7 +226,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			const auto* infos   = reader.GetArray<DescriptorInfo>(p.info_count);
+ 			Detail::RebuildDescriptorWrites(state, records, p.write_count, infos, p.info_count,
+ 			                                nullptr);
+-			check(VerifyHash::PushDescriptorSet(p.point, p.layout, p.set, p.write_count,
++			KYTY_REPLAY_CHECK(VerifyHash::PushDescriptorSet(p.point, p.layout, p.set, p.write_count,
+ 			                                    state.writes.data()));
+ 			exec.pushDescriptorSetKHR(p.point, p.layout, p.set, p.write_count, state.writes.data());
+ 			break;
+@@ -234,14 +237,14 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			const auto* infos   = reader.GetArray<DescriptorInfo>(p.info_count);
+ 			Detail::RebuildDescriptorWrites(state, records, p.write_count, infos, p.info_count,
+ 			                                p.set);
+-			check(VerifyHash::UpdateDescriptorSets(p.set, p.write_count, state.writes.data()));
++			KYTY_REPLAY_CHECK(VerifyHash::UpdateDescriptorSets(p.set, p.write_count, state.writes.data()));
+ 			exec.updateDescriptorSets(p.set, p.write_count, state.writes.data());
+ 			break;
+ 		}
+ 		case Op::PushConstants: {
+ 			const auto& p    = reader.Get<PushConstantsPacket>();
+ 			const auto* data = reader.GetArray<uint8_t>(p.size);
+-			check(VerifyHash::PushConstants(p.layout, p.stages, p.offset, p.size, data));
++			KYTY_REPLAY_CHECK(VerifyHash::PushConstants(p.layout, p.stages, p.offset, p.size, data));
+ 			exec.pushConstants(p.layout, p.stages, p.offset, p.size, data);
+ 			break;
+ 		}
+@@ -253,82 +256,82 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			    p.has_sizes != 0 ? reader.GetArray<vk::DeviceSize>(p.count) : nullptr;
+ 			const auto* strides =
+ 			    p.has_strides != 0 ? reader.GetArray<vk::DeviceSize>(p.count) : nullptr;
+-			check(
++			KYTY_REPLAY_CHECK(
+ 			    VerifyHash::BindVertexBuffers2(p.first, p.count, buffers, offsets, sizes, strides));
+ 			exec.bindVertexBuffers2(p.first, p.count, buffers, offsets, sizes, strides);
+ 			break;
+ 		}
+ 		case Op::BindIndexBuffer: {
+ 			const auto& p = reader.Get<BindIndexBufferPacket>();
+-			check(VerifyHash::BindIndexBuffer(p.buffer, p.offset, p.type));
++			KYTY_REPLAY_CHECK(VerifyHash::BindIndexBuffer(p.buffer, p.offset, p.type));
+ 			exec.bindIndexBuffer(p.buffer, p.offset, p.type);
+ 			break;
+ 		}
+ 		case Op::SetViewportWithCount: {
+ 			const auto& p         = reader.Get<CountPacket>();
+ 			const auto* viewports = reader.GetArray<vk::Viewport>(p.count);
+-			check(VerifyHash::Viewports(p.count, viewports));
++			KYTY_REPLAY_CHECK(VerifyHash::Viewports(p.count, viewports));
+ 			exec.setViewportWithCount(p.count, viewports);
+ 			break;
+ 		}
+ 		case Op::SetScissorWithCount: {
+ 			const auto& p        = reader.Get<CountPacket>();
+ 			const auto* scissors = reader.GetArray<vk::Rect2D>(p.count);
+-			check(VerifyHash::Scissors(p.count, scissors));
++			KYTY_REPLAY_CHECK(VerifyHash::Scissors(p.count, scissors));
+ 			exec.setScissorWithCount(p.count, scissors);
+ 			break;
+ 		}
+ 		case Op::SetLineWidth: {
+ 			const auto& p = reader.Get<FloatPacket>();
+-			check(VerifyHash::Floats(op, &p.value, 1));
++			KYTY_REPLAY_CHECK(VerifyHash::Floats(op, &p.value, 1));
+ 			exec.setLineWidth(p.value);
+ 			break;
+ 		}
+ 		case Op::SetBlendConstants: {
+ 			const auto& p = reader.Get<Float4Packet>();
+-			check(VerifyHash::Floats(op, p.values, 4));
++			KYTY_REPLAY_CHECK(VerifyHash::Floats(op, p.values, 4));
+ 			exec.setBlendConstants(p.values);
+ 			break;
+ 		}
+ 		case Op::SetDepthTestEnable: {
+ 			const auto& p = reader.Get<UintPacket>();
+-			check(VerifyHash::Value(op, p.value));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, p.value));
+ 			exec.setDepthTestEnable(p.value);
+ 			break;
+ 		}
+ 		case Op::SetDepthWriteEnable: {
+ 			const auto& p = reader.Get<UintPacket>();
+-			check(VerifyHash::Value(op, p.value));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, p.value));
+ 			exec.setDepthWriteEnable(p.value);
+ 			break;
+ 		}
+ 		case Op::SetDepthCompareOp: {
+ 			const auto& p = reader.Get<UintPacket>();
+-			check(VerifyHash::Value(op, p.value));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, p.value));
+ 			exec.setDepthCompareOp(static_cast<vk::CompareOp>(p.value));
+ 			break;
+ 		}
+ 		case Op::SetDepthBiasEnable: {
+ 			const auto& p = reader.Get<UintPacket>();
+-			check(VerifyHash::Value(op, p.value));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, p.value));
+ 			exec.setDepthBiasEnable(p.value);
+ 			break;
+ 		}
+ 		case Op::SetDepthBias: {
+ 			const auto& p = reader.Get<Float3Packet>();
+-			check(VerifyHash::Floats(op, p.values, 3));
++			KYTY_REPLAY_CHECK(VerifyHash::Floats(op, p.values, 3));
+ 			exec.setDepthBias(p.values[0], p.values[1], p.values[2]);
+ 			break;
+ 		}
+ 		case Op::SetStencilTestEnable: {
+ 			const auto& p = reader.Get<UintPacket>();
+-			check(VerifyHash::Value(op, p.value));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, p.value));
+ 			exec.setStencilTestEnable(p.value);
+ 			break;
+ 		}
+ 		case Op::SetStencilOp: {
+ 			const auto& p = reader.Get<StencilOpPacket>();
+-			check(VerifyHash::Value(op, static_cast<VkStencilFaceFlags>(p.faces),
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, static_cast<VkStencilFaceFlags>(p.faces),
+ 			                        static_cast<uint64_t>(p.fail), static_cast<uint64_t>(p.pass),
+ 			                        static_cast<uint64_t>(p.depth_fail),
+ 			                        static_cast<uint64_t>(p.compare)));
+@@ -337,69 +340,69 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 		}
+ 		case Op::SetStencilCompareMask: {
+ 			const auto& p = reader.Get<StencilValuePacket>();
+-			check(VerifyHash::Value(op, static_cast<VkStencilFaceFlags>(p.faces), p.value));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, static_cast<VkStencilFaceFlags>(p.faces), p.value));
+ 			exec.setStencilCompareMask(p.faces, p.value);
+ 			break;
+ 		}
+ 		case Op::SetStencilWriteMask: {
+ 			const auto& p = reader.Get<StencilValuePacket>();
+-			check(VerifyHash::Value(op, static_cast<VkStencilFaceFlags>(p.faces), p.value));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, static_cast<VkStencilFaceFlags>(p.faces), p.value));
+ 			exec.setStencilWriteMask(p.faces, p.value);
+ 			break;
+ 		}
+ 		case Op::SetStencilReference: {
+ 			const auto& p = reader.Get<StencilValuePacket>();
+-			check(VerifyHash::Value(op, static_cast<VkStencilFaceFlags>(p.faces), p.value));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, static_cast<VkStencilFaceFlags>(p.faces), p.value));
+ 			exec.setStencilReference(p.faces, p.value);
+ 			break;
+ 		}
+ 		case Op::SetCullMode: {
+ 			const auto& p = reader.Get<UintPacket>();
+-			check(VerifyHash::Value(op, p.value));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, p.value));
+ 			exec.setCullMode(vk::CullModeFlags(p.value));
+ 			break;
+ 		}
+ 		case Op::SetFrontFace: {
+ 			const auto& p = reader.Get<UintPacket>();
+-			check(VerifyHash::Value(op, p.value));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, p.value));
+ 			exec.setFrontFace(static_cast<vk::FrontFace>(p.value));
+ 			break;
+ 		}
+ 		case Op::SetDepthBoundsTestEnable: {
+ 			const auto& p = reader.Get<UintPacket>();
+-			check(VerifyHash::Value(op, p.value));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, p.value));
+ 			exec.setDepthBoundsTestEnable(p.value);
+ 			break;
+ 		}
+ 		case Op::SetDepthBounds: {
+ 			const auto& p = reader.Get<Float2Packet>();
+-			check(VerifyHash::Floats(op, p.values, 2));
++			KYTY_REPLAY_CHECK(VerifyHash::Floats(op, p.values, 2));
+ 			exec.setDepthBounds(p.values[0], p.values[1]);
+ 			break;
+ 		}
+ 		case Op::SetColorWriteEnable: {
+ 			const auto& p       = reader.Get<CountPacket>();
+ 			const auto* enables = reader.GetArray<vk::Bool32>(p.count);
+-			check(VerifyHash::ColorWriteEnable(p.count, enables));
++			KYTY_REPLAY_CHECK(VerifyHash::ColorWriteEnable(p.count, enables));
+ 			exec.setColorWriteEnableEXT(p.count, enables);
+ 			break;
+ 		}
+ 		case Op::SetAttachmentFeedbackLoopEnable: {
+ 			const auto& p = reader.Get<UintPacket>();
+-			check(VerifyHash::Value(op, p.value));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, p.value));
+ 			exec.setAttachmentFeedbackLoopEnableEXT(vk::ImageAspectFlags(p.value));
+ 			break;
+ 		}
+ 		case Op::Draw: {
+ 			const auto& p = reader.Get<DrawPacket>();
+-			check(VerifyHash::Value(op, p.vertex_count, p.instance_count, p.first_vertex,
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, p.vertex_count, p.instance_count, p.first_vertex,
+ 			                        p.first_instance));
+ 			exec.draw(p.vertex_count, p.instance_count, p.first_vertex, p.first_instance);
+ 			break;
+ 		}
+ 		case Op::DrawIndexed: {
+ 			const auto& p = reader.Get<DrawIndexedPacket>();
+-			check(VerifyHash::Value(op, p.index_count, p.instance_count, p.first_index,
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, p.index_count, p.instance_count, p.first_index,
+ 			                        static_cast<uint32_t>(p.vertex_offset), p.first_instance));
+ 			exec.drawIndexed(p.index_count, p.instance_count, p.first_index, p.vertex_offset,
+ 			                 p.first_instance);
+@@ -407,7 +410,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 		}
+ 		case Op::DrawMeshTasks: {
+ 			const auto& p = reader.Get<Groups3Packet>();
+-			check(VerifyHash::Value(op, p.x, p.y, p.z));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, p.x, p.y, p.z));
+ 			exec.drawMeshTasksEXT(p.x, p.y, p.z);
+ 			break;
+ 		}
+@@ -418,7 +421,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			uint64_t    buffer_bits = 0;
+ 			const auto  raw         = static_cast<VkBuffer>(p.buffer);
+ 			std::memcpy(&buffer_bits, &raw, sizeof(buffer_bits));
+-			check(VerifyHash::Value(op, buffer_bits, p.offset, p.draw_count, p.stride));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, buffer_bits, p.offset, p.draw_count, p.stride));
+ 			if (op == Op::DrawMeshTasksIndirect) {
+ 				exec.drawMeshTasksIndirectEXT(p.buffer, p.offset, p.draw_count, p.stride);
+ 			} else if (op == Op::DrawIndirect) {
+@@ -438,7 +441,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			const auto  raw_count   = static_cast<VkBuffer>(p.count_buffer);
+ 			std::memcpy(&buffer_bits, &raw, sizeof(buffer_bits));
+ 			std::memcpy(&count_bits, &raw_count, sizeof(count_bits));
+-			check(VerifyHash::Value(op, buffer_bits, p.offset, count_bits, p.count_offset,
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, buffer_bits, p.offset, count_bits, p.count_offset,
+ 			                        p.max_count, p.stride));
+ 			if (op == Op::DrawMeshTasksIndirectCount) {
+ 				exec.drawMeshTasksIndirectCountEXT(p.buffer, p.offset, p.count_buffer,
+@@ -454,13 +457,13 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 		}
+ 		case Op::Dispatch: {
+ 			const auto& p = reader.Get<Groups3Packet>();
+-			check(VerifyHash::Value(op, p.x, p.y, p.z));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, p.x, p.y, p.z));
+ 			exec.dispatch(p.x, p.y, p.z);
+ 			break;
+ 		}
+ 		case Op::DispatchBase: {
+ 			const auto& p = reader.Get<DispatchBasePacket>();
+-			check(VerifyHash::Value(op, p.base_x, p.base_y, p.base_z, p.x, p.y, p.z));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, p.base_x, p.base_y, p.base_z, p.x, p.y, p.z));
+ 			exec.dispatchBase(p.base_x, p.base_y, p.base_z, p.x, p.y, p.z);
+ 			break;
+ 		}
+@@ -469,7 +472,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			uint64_t    buffer_bits = 0;
+ 			const auto  raw         = static_cast<VkBuffer>(p.buffer);
+ 			std::memcpy(&buffer_bits, &raw, sizeof(buffer_bits));
+-			check(VerifyHash::Value(op, buffer_bits, p.offset));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, buffer_bits, p.offset));
+ 			exec.dispatchIndirect(p.buffer, p.offset);
+ 			break;
+ 		}
+@@ -479,7 +482,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			uint64_t    pool_bits = 0;
+ 			const auto  raw       = static_cast<VkQueryPool>(p.pool);
+ 			std::memcpy(&pool_bits, &raw, sizeof(pool_bits));
+-			check(VerifyHash::Value(op, pool_bits, p.first, p.count));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, pool_bits, p.first, p.count));
+ 			if (op == Op::ResetQueryPool) {
+ 				exec.resetQueryPool(p.pool, p.first, p.count);
+ 			} else {
+@@ -492,7 +495,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			uint64_t    pool_bits = 0;
+ 			const auto  raw       = static_cast<VkQueryPool>(p.pool);
+ 			std::memcpy(&pool_bits, &raw, sizeof(pool_bits));
+-			check(VerifyHash::Value(op, pool_bits, p.query,
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, pool_bits, p.query,
+ 			                        static_cast<VkQueryControlFlags>(p.flags)));
+ 			exec.beginQuery(p.pool, p.query, p.flags);
+ 			break;
+@@ -505,7 +508,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			const auto  raw_dest  = static_cast<VkBuffer>(p.destination);
+ 			std::memcpy(&pool_bits, &raw_pool, sizeof(pool_bits));
+ 			std::memcpy(&dest_bits, &raw_dest, sizeof(dest_bits));
+-			check(VerifyHash::Value(
++			KYTY_REPLAY_CHECK(VerifyHash::Value(
+ 			    op, pool_bits, p.first, p.count, dest_bits, p.offset,
+ 			    p.stride ^
+ 			        (static_cast<uint64_t>(static_cast<VkQueryResultFlags>(p.flags)) << 40u)));
+@@ -518,14 +521,14 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			uint64_t    pool_bits = 0;
+ 			const auto  raw       = static_cast<VkQueryPool>(p.pool);
+ 			std::memcpy(&pool_bits, &raw, sizeof(pool_bits));
+-			check(VerifyHash::Value(op, pool_bits, p.query, p.stage));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, pool_bits, p.query, p.stage));
+ 			const auto stage = vk::PipelineStageFlags2(static_cast<VkPipelineStageFlags2>(p.stage));
+ 			exec.writeTimestamp2(stage, p.pool, p.query);
+ 			break;
+ 		}
+ 		case Op::HostCopy: {
+ 			const auto& p = reader.Get<HostCopyPacket>();
+-			check(VerifyHash::Value(op, p.destination, p.source, p.size));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, p.destination, p.source, p.size));
+ 			exec.hostCopy(reinterpret_cast<void*>(static_cast<uintptr_t>(p.destination)), p.source,
+ 			              p.size);
+ 			break;
+@@ -535,7 +538,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			uint64_t    buffer_bits = 0;
+ 			const auto  raw         = static_cast<VkBuffer>(p.buffer);
+ 			std::memcpy(&buffer_bits, &raw, sizeof(buffer_bits));
+-			check(VerifyHash::Value(op, buffer_bits, p.offset, p.stage, p.marker));
++			KYTY_REPLAY_CHECK(VerifyHash::Value(op, buffer_bits, p.offset, p.stage, p.marker));
+ 			exec.writeBufferMarkerAMD(static_cast<vk::PipelineStageFlagBits>(p.stage), p.buffer, p.offset,
+ 			                          p.marker);
+ 			break;
+@@ -545,7 +548,7 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			const auto*         ranges = reader.GetArray<vk::ImageSubresourceRange>(p.count);
+ 			vk::ClearColorValue color {};
+ 			std::memcpy(&color, p.value, sizeof(color));
+-			check(VerifyHash::ClearColorImage(p.image, p.layout, color, p.count, ranges));
++			KYTY_REPLAY_CHECK(VerifyHash::ClearColorImage(p.image, p.layout, color, p.count, ranges));
+ 			exec.clearColorImage(p.image, p.layout, &color, p.count, ranges);
+ 			break;
+ 		}
+@@ -553,11 +556,12 @@ void Replay(const Header& header, Exec& exec, ReplayState& state, MismatchHandle
+ 			const auto& p      = reader.Get<ClearImagePacket>();
+ 			const auto* ranges = reader.GetArray<vk::ImageSubresourceRange>(p.count);
+ 			const vk::ClearDepthStencilValue value {std::bit_cast<float>(p.value[0]), p.value[1]};
+-			check(VerifyHash::ClearDepthStencilImage(p.image, p.layout, value, p.count, ranges));
++			KYTY_REPLAY_CHECK(VerifyHash::ClearDepthStencilImage(p.image, p.layout, value, p.count, ranges));
+ 			exec.clearDepthStencilImage(p.image, p.layout, &value, p.count, ranges);
+ 			break;
+ 		}
+ 	}
++#undef KYTY_REPLAY_CHECK
+ 	if (site != nullptr) {
+ 		exec.LeaveSite();
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/context.cpp b/src/graphics/host_gpu/renderer/context.cpp
+index 7c1b0d2b..7092c7e1 100644
+--- a/src/graphics/host_gpu/renderer/context.cpp
++++ b/src/graphics/host_gpu/renderer/context.cpp
+@@ -58,12 +58,16 @@ static bool EnvSwitch(const char* name, bool default_value) {
+ // tests against the depth buffer it also samples, then the next transition of it: a
+ // write-after-write the barrier made for the shader reads did not cover) and a write-back for the
+ // driver.
+-static vk::AttachmentStoreOp DepthStoreOp(vk::ImageLayout layout, bool stencil) {
++bool DepthRoStoreNoneEnabled() {
+ 	static const bool enabled = [] {
+ 		const auto* value = std::getenv("KYTY_DEPTH_RO_STORE_NONE");
+ 		return value != nullptr && std::strcmp(value, "1") == 0;
+ 	}();
+-	if (enabled) {
++	return enabled;
++}
++
++static vk::AttachmentStoreOp DepthStoreOp(vk::ImageLayout layout, bool stencil) {
++	if (DepthRoStoreNoneEnabled()) {
+ 		switch (layout) {
+ 			case vk::ImageLayout::eDepthStencilReadOnlyOptimal: return vk::AttachmentStoreOp::eNone;
+ 			case vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal:
+@@ -289,6 +293,19 @@ CommandSink CommandBuffer::Sink() const {
+ 	return CommandSink(*this);
+ }
+ 
++CommandSink CommandBuffer::DispatchSink() const {
++	EXIT_IF(IsInvalid());
++	if (m_internal_recording == 0 && BarrierBatchEnabled()) {
++		FlushBarriers();
++		m_recorded_since_flush = true;
++		m_epoch_clean          = false;
++		m_overlap_open         = false;
++		m_gds_synced_stages    = {};
++	}
++	m_push_constants.valid = false;
++	return CommandSink(*this);
++}
++
+ CommandSink CommandBuffer::HelperSink() const {
+ 	if (Encoding() && !g_sink_routes.On()) {
+ 		// The former Handle() path: drain, then record natively in the direct window.
+@@ -337,6 +354,23 @@ void CommandBuffer::ResetBarrierState() const {
+ 	m_internal_recording   = 0;
+ 	m_feedback_keep.reset();
+ 	m_overlap_open         = false;
++	m_overlap_lds          = false;
++	m_pending_cs           = false;
++	m_pending_cs_write     = false;
++	m_overlapped_cs_write  = false;
++	m_non_cs_since_barrier = true;
++	m_gds_synced_stages    = {};
++}
++
++bool CommandBuffer::IsGdsSyncedInActivePass(vk::PipelineStageFlags2 dst_stages) const noexcept {
++	if (!BarrierBatchEnabled() || !m_rendering ||
++	    (m_gds_synced_stages & dst_stages) != dst_stages) {
++		return false;
++	}
++	return m_pending.Empty() ||
++	       (m_pending.has_memory && m_pending.images.empty() && m_pending.buffers.empty() &&
++	        m_pending.uploads.empty() &&
++	        m_pending.origins == OriginBit(BarrierOrigin::ShaderWrite));
+ }
+ 
+ bool DispatchOverlapEnabled() {
+@@ -344,26 +378,119 @@ bool DispatchOverlapEnabled() {
+ }
+ 
+ void CommandBuffer::NoteGuestDispatch(bool lds) const {
+-	// Called right after the dispatch's ShaderAccess request: nothing may have been recorded or
+-	// requested since the dispatch except that request.
+-	m_overlap_open = BarrierBatchEnabled() && m_pending.has_memory && m_pending.images.empty() &&
+-	                 m_pending.buffers.empty() && m_pending.uploads.empty() &&
+-	                 m_pending.origins == OriginBit(BarrierOrigin::ShaderAccess);
+-	m_overlap_lds = lds;
++	// Called right after the dispatch's RequestComputePostBarrier: nothing may have been recorded
++	// or requested since the dispatch except that deferred post-compute barrier.
++	m_overlap_open = BarrierBatchEnabled() && m_pending_cs && m_pending.Empty();
++	m_overlap_lds       = lds;
++	m_gds_synced_stages = {};
++}
++
++void CommandBuffer::RequestComputePostBarrier(bool has_writes) const {
++	if (!BarrierBatchEnabled()) {
++		EndRendering();
++		vk::MemoryBarrier2 barrier {};
++		barrier.srcStageMask = vk::PipelineStageFlagBits2::eComputeShader;
++		barrier.srcAccessMask =
++		    has_writes ? vk::AccessFlagBits2::eShaderWrite : vk::AccessFlags2 {};
++		barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
++		barrier.dstAccessMask = has_writes
++		                            ? (vk::AccessFlagBits2::eMemoryRead |
++		                               vk::AccessFlagBits2::eMemoryWrite)
++		                            : vk::AccessFlags2 {};
++		vk::DependencyInfo dependency {};
++		dependency.memoryBarrierCount = 1;
++		dependency.pMemoryBarriers    = &barrier;
++		m_buffer.pipelineBarrier2(dependency);
++		return;
++	}
++	m_pending_cs           = true;
++	m_pending_cs_write     |= has_writes | std::exchange(m_overlapped_cs_write, false);
++	m_recorded_since_flush = true;
++	m_gds_synced_stages    = {};
++}
++
++void CommandBuffer::MaterializeComputePostBarrier() const {
++	if (!m_pending_cs) {
++		return;
++	}
++	const bool wrote   = m_pending_cs_write;
++	m_pending_cs       = false;
++	m_pending_cs_write = false;
++	constexpr auto dst_stages = vk::PipelineStageFlagBits2::eAllGraphics |
++	                            vk::PipelineStageFlagBits2::eComputeShader |
++	                            vk::PipelineStageFlagBits2::eTransfer;
++	if (wrote) {
++		constexpr auto dst_access =
++		    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
++		    vk::AccessFlagBits2::eVertexAttributeRead | vk::AccessFlagBits2::eIndexRead |
++		    vk::AccessFlagBits2::eUniformRead | vk::AccessFlagBits2::eIndirectCommandRead |
++		    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite |
++		    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite |
++		    vk::AccessFlagBits2::eDepthStencilAttachmentRead |
++		    vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
++		RequestMemoryBarrier(vk::PipelineStageFlagBits2::eComputeShader,
++		                     vk::AccessFlagBits2::eShaderWrite, dst_stages, dst_access,
++		                     BarrierOrigin::ShaderAccess);
++	} else {
++		// Read-only dispatch: ordering before later writers is a pure WAR execution barrier.
++		RequestMemoryBarrier(vk::PipelineStageFlagBits2::eComputeShader, {}, dst_stages, {},
++		                     BarrierOrigin::ShaderAccess);
++	}
++}
++
++bool CommandBuffer::PrepareComputeDispatch(bool has_writes, bool no_overlap,
++                                           bool overlap_enabled) const {
++	const bool can_overlap =
++	    m_overlap_open && !no_overlap && !m_overlap_lds && m_pending_cs && m_pending.Empty();
++	m_overlap_open = false;
++	if (can_overlap && overlap_enabled) {
++		// Clear m_pending_cs so DispatchSink() does not flush a barrier before this overlapped
++		// dispatch; carry m_pending_cs_write into m_overlapped_cs_write so RequestComputePostBarrier
++		// after this dispatch still covers writes from every earlier overlapped dispatch.
++		m_overlapped_cs_write |= m_pending_cs_write;
++		m_pending_cs           = false;
++		m_pending_cs_write     = false;
++		return true;
++	}
++	if (m_pending_cs) {
++		const bool prev_wrote = m_pending_cs_write;
++		m_pending_cs          = false;
++		m_pending_cs_write    = false;
++		if (prev_wrote) {
++			RequestMemoryBarrier(vk::PipelineStageFlagBits2::eComputeShader,
++			                     vk::AccessFlagBits2::eShaderWrite,
++			                     vk::PipelineStageFlagBits2::eComputeShader,
++			                     vk::AccessFlagBits2::eShaderRead |
++			                         vk::AccessFlagBits2::eShaderWrite,
++			                     BarrierOrigin::ShaderAccess);
++		} else if (has_writes) {
++			// Read-only compute -> writing compute: execution-only WAR barrier (no L2 flush).
++			RequestMemoryBarrier(vk::PipelineStageFlagBits2::eComputeShader, {},
++			                     vk::PipelineStageFlagBits2::eComputeShader, {},
++			                     BarrierOrigin::ShaderWriteHazard);
++		}
++	}
++	if (has_writes && m_non_cs_since_barrier) {
++		RequestMemoryBarrier(vk::PipelineStageFlagBits2::eAllGraphics |
++		                         vk::PipelineStageFlagBits2::eTransfer |
++		                         vk::PipelineStageFlagBits2::eComputeShader,
++		                     vk::AccessFlagBits2::eMemoryWrite,
++		                     vk::PipelineStageFlagBits2::eComputeShader,
++		                     vk::AccessFlagBits2::eShaderRead |
++		                         vk::AccessFlagBits2::eShaderWrite,
++		                     BarrierOrigin::ShaderWriteHazard);
++	}
++	return can_overlap;
+ }
+ 
+ bool CommandBuffer::TakeDispatchOverlap(bool lds, bool take) const {
+ 	const bool open = m_overlap_open;
+ 	m_overlap_open  = false;
+-	if (!open || lds || m_overlap_lds || !m_pending.has_memory || !m_pending.images.empty() ||
+-	    !m_pending.buffers.empty() || !m_pending.uploads.empty() ||
+-	    m_pending.origins != OriginBit(BarrierOrigin::ShaderAccess)) {
++	if (!open || lds || m_overlap_lds || !m_pending_cs || !m_pending.Empty()) {
+ 		return false;
+ 	}
+ 	if (take) {
+-		// The next dispatch's own ShaderAccess request covers the dropped one: its first scope is
+-		// every earlier compute shader access, the dropped dispatch's included.
+-		m_pending.Clear();
++		// Preserves m_pending_cs_write for the next barrier.
+ 	}
+ 	return true;
+ }
+@@ -433,11 +560,58 @@ void CommandBuffer::RequestBufferBarrier(const vk::BufferMemoryBarrier2& barrier
+ 	if (!m_pending.Empty()) {
+ 		CountBatch(GpuOpProfiler::BarrierBatchEvent::Merged);
+ 	}
+-	m_pending.buffers.push_back(barrier);
++	if (origin == BarrierOrigin::Gds) {
++		m_pending.gds_dst_stages |= barrier.dstStageMask;
++	}
++	// Coalesce identical buffer/range barriers queued with nothing recorded between them.
++	bool merged = false;
++	for (auto& pending: m_pending.buffers) {
++		if (pending.buffer == barrier.buffer && pending.offset == barrier.offset &&
++		    pending.size == barrier.size &&
++		    pending.srcQueueFamilyIndex == barrier.srcQueueFamilyIndex &&
++		    pending.dstQueueFamilyIndex == barrier.dstQueueFamilyIndex) {
++			pending.srcStageMask |= barrier.srcStageMask;
++			pending.srcAccessMask |= barrier.srcAccessMask;
++			pending.dstStageMask |= barrier.dstStageMask;
++			pending.dstAccessMask |= barrier.dstAccessMask;
++			merged = true;
++			break;
++		}
++	}
++	if (!merged) {
++		m_pending.buffers.push_back(barrier);
++	}
+ 	m_pending.origins |= OriginBit(origin);
+ 	CountOriginRequest(origin);
+ }
+ 
++static bool ImageSubresourceRangesDisjoint(const vk::ImageSubresourceRange& a,
++                                           const vk::ImageSubresourceRange& b) {
++	if (!(a.aspectMask & b.aspectMask)) {
++		return true;
++	}
++	if ((a.levelCount != VK_REMAINING_MIP_LEVELS &&
++	     a.baseMipLevel + a.levelCount <= b.baseMipLevel) ||
++	    (b.levelCount != VK_REMAINING_MIP_LEVELS &&
++	     b.baseMipLevel + b.levelCount <= a.baseMipLevel)) {
++		return true;
++	}
++	if ((a.layerCount != VK_REMAINING_ARRAY_LAYERS &&
++	     a.baseArrayLayer + a.layerCount <= b.baseArrayLayer) ||
++	    (b.layerCount != VK_REMAINING_ARRAY_LAYERS &&
++	     b.baseArrayLayer + b.layerCount <= a.baseArrayLayer)) {
++		return true;
++	}
++	return false;
++}
++
++static bool SameImageSubresourceRange(const vk::ImageSubresourceRange& a,
++                                      const vk::ImageSubresourceRange& b) {
++	return a.aspectMask == b.aspectMask && a.baseMipLevel == b.baseMipLevel &&
++	       a.levelCount == b.levelCount && a.baseArrayLayer == b.baseArrayLayer &&
++	       a.layerCount == b.layerCount;
++}
++
+ bool CommandBuffer::BatchImageBarriers(std::span<const vk::ImageMemoryBarrier2> barriers,
+                                        vk::CommandBuffer target, bool deferrable) const {
+ 	if (!BarrierBatchEnabled() || IsInvalid() || target != m_buffer) {
+@@ -451,10 +625,43 @@ bool CommandBuffer::BatchImageBarriers(std::span<const vk::ImageMemoryBarrier2>
+ 		CountBatch(GpuOpProfiler::BarrierBatchEvent::Merged);
+ 	}
+ 	for (const auto& barrier: barriers) {
+-		// Layout transitions of one image stay in separate, ordered barrier commands.
+-		if (std::ranges::any_of(m_pending.images, [&barrier](const auto& pending) {
+-			    return pending.image == barrier.image;
+-		    })) {
++		// Disjoint subresources of one image need no flush; identical subresources where at most
++		// one of the two consecutive barriers transitions layout merge into a single barrier.
++		bool merged   = false;
++		bool conflict = false;
++		for (auto& pending: m_pending.images) {
++			if (pending.image != barrier.image) {
++				continue;
++			}
++			if (ImageSubresourceRangesDisjoint(pending.subresourceRange,
++			                                   barrier.subresourceRange)) {
++				continue;
++			}
++			const bool chainable =
++			    SameImageSubresourceRange(pending.subresourceRange, barrier.subresourceRange) &&
++			    pending.newLayout == barrier.oldLayout &&
++			    (barrier.oldLayout == barrier.newLayout ||
++			     pending.oldLayout == pending.newLayout) &&
++			    pending.srcQueueFamilyIndex == barrier.srcQueueFamilyIndex &&
++			    pending.dstQueueFamilyIndex == barrier.dstQueueFamilyIndex;
++			if (chainable) {
++				pending.newLayout = barrier.newLayout;
++				pending.srcStageMask |= barrier.srcStageMask;
++				pending.srcAccessMask |= barrier.srcAccessMask;
++				pending.dstStageMask |= barrier.dstStageMask;
++				pending.dstAccessMask |= barrier.dstAccessMask;
++				merged = true;
++				break;
++			}
++			conflict = true;
++			break;
++		}
++		if (merged) {
++			m_pending.origins |= OriginBit(BarrierOrigin::Image);
++			CountOriginRequest(BarrierOrigin::Image);
++			continue;
++		}
++		if (conflict) {
+ 			Profiler::CountFrameEvent(Profiler::FrameEvent::ImageBarrierSameImageFlushes);
+ 			if (m_rendering) {
+ 				Profiler::CountFrameEvent(Profiler::FrameEvent::ImageBarrierSameImageRenderEnds);
+@@ -600,12 +807,33 @@ void CommandBuffer::RecordPendingUploads() const {
+ 	m_pending.upload_regions.clear();
+ }
+ 
++static bool CoversNonCsToCompute(const vk::MemoryBarrier2& m) noexcept {
++	const bool src_ok =
++	    static_cast<bool>(m.srcStageMask & vk::PipelineStageFlagBits2::eAllCommands) ||
++	    (static_cast<bool>(m.srcStageMask & vk::PipelineStageFlagBits2::eAllGraphics) &&
++	     static_cast<bool>(m.srcStageMask & vk::PipelineStageFlagBits2::eTransfer));
++	const bool src_acc = static_cast<bool>(m.srcAccessMask & vk::AccessFlagBits2::eMemoryWrite);
++	const bool dst_ok  = static_cast<bool>(m.dstStageMask &
++	                                      (vk::PipelineStageFlagBits2::eAllCommands |
++	                                       vk::PipelineStageFlagBits2::eComputeShader));
++	const bool dst_acc =
++	    static_cast<bool>(m.dstAccessMask &
++	                      (vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eShaderRead)) &&
++	    static_cast<bool>(m.dstAccessMask & (vk::AccessFlagBits2::eMemoryWrite |
++	                                         vk::AccessFlagBits2::eShaderWrite));
++	return src_ok && src_acc && dst_ok && dst_acc;
++}
++
+ void CommandBuffer::FlushBarriers() const {
++	if (m_pending_cs) {
++		MaterializeComputePostBarrier();
++	}
+ 	if (m_pending.Empty()) {
+ 		return;
+ 	}
+ 	EXIT_IF(IsInvalid());
+-	if (m_rendering && !m_pending.uploads.empty()) {
++	const bool had_uploads = !m_pending.uploads.empty();
++	if (m_rendering && had_uploads) {
+ 		MemoryStats::Count(MemoryStats::Counter::UploadRenderSplits);
+ 	}
+ 	if (m_rendering) {
+@@ -615,8 +843,9 @@ void CommandBuffer::FlushBarriers() const {
+ 		// is entered, so the end is attributed to the site whose command needed the flush.
+ 		EndRendering();
+ 	}
+-	if (!m_pending.uploads.empty()) {
++	if (had_uploads) {
+ 		RecordPendingUploads();
++		m_non_cs_since_barrier = true;
+ 	}
+ 	const GpuOpProfiler::ScopedSite site(BatchSite(m_pending.origins));
+ 	++m_internal_recording;
+@@ -651,13 +880,23 @@ void CommandBuffer::FlushBarriers() const {
+ 	m_last_memory_valid = m_pending.has_memory;
+ 	if (m_pending.has_memory) {
+ 		m_last_memory = m_pending.memory;
++		if (!had_uploads && CoversNonCsToCompute(m_pending.memory)) {
++			m_non_cs_since_barrier = false;
++		}
+ 	}
+-	m_recorded_since_flush = false;
++	const bool prev_recorded = m_recorded_since_flush;
++	m_recorded_since_flush   = false;
+ 	// A full batch orders everything before it against everything after it; its buffer/image
+ 	// barriers were widened by the same scopes above.
+ 	m_epoch_clean    = m_pending.has_memory && IsFullBarrier(m_pending.memory);
+ 	m_epoch_instance = 0;
+ 	m_overlap_open   = false;
++	if (m_pending.gds_dst_stages) {
++		m_gds_synced_stages = prev_recorded ? m_pending.gds_dst_stages
++		                                    : (m_gds_synced_stages | m_pending.gds_dst_stages);
++	} else if (prev_recorded) {
++		m_gds_synced_stages = {};
++	}
+ 	m_pending.Clear();
+ }
+ 
+@@ -693,6 +932,7 @@ bool CommandBuffer::CanSinkDrawWrites() const {
+ void CommandBuffer::NoteDrawRecorded() const {
+ 	m_recorded_since_flush = true;
+ 	m_overlap_open         = false;
++	m_non_cs_since_barrier = true;
+ 	if (!(m_draw_scope && m_draw_safe && m_rendering && m_epoch_instance == m_rendering_serial)) {
+ 		m_epoch_clean = false;
+ 	}
+@@ -813,8 +1053,10 @@ void CommandBuffer::PushConstants(vk::PipelineLayout layout, vk::ShaderStageFlag
+ 
+ void CommandBuffer::NoteFreshPush(vk::PipelineBindPoint point) {
+ 	// As PushDescriptors' known_miss branch after recording.
++	const auto index = BindingPointIndex(point);
++	m_descriptor_epochs[index]++;
+ 	Profiler::CountFrameEvent(Profiler::FrameEvent::DescriptorPushes);
+-	auto& state     = m_descriptor_states[BindingPointIndex(point)];
++	auto& state     = m_descriptor_states[index];
+ 	state.layout    = nullptr;
+ 	state.bound_set = nullptr;
+ }
+@@ -966,6 +1208,42 @@ static bool SameRendering(const RenderState& a, const RenderState& b) {
+ 	return true;
+ }
+ 
++bool CommandBuffer::ContinueRenderingIfSame(uint64_t expected_serial) const {
++	if (!m_rendering || expected_serial == 0 || m_rendering_serial != expected_serial) {
++		return false;
++	}
++	const auto count_control = GetRegisters().GetDepthCountControl();
++	if (m_occlusion_control != count_control) {
++		auto& occlusion = m_context.GetOcclusionCounter();
++		if (!OcclusionCounter::GateEnabled() || occlusion.Active() ||
++		    occlusion.WouldCount(count_control)) {
++			return false;
++		}
++		m_occlusion_control = count_control;
++	}
++	if (!BarrierBatchEnabled()) {
++		return true;
++	}
++	if (m_pending.Empty()) {
++		m_feedback_keep.reset();
++		NoteDrawRecorded();
++		return true;
++	}
++	if (CanSinkPending()) {
++		CountBatch(GpuOpProfiler::BarrierBatchEvent::Sunk);
++		m_feedback_keep.reset();
++		NoteDrawRecorded();
++		return true;
++	}
++	if (CanSinkDrawWrites()) {
++		CountBatch(GpuOpProfiler::BarrierBatchEvent::DrawWriteSinks);
++		m_feedback_keep.reset();
++		NoteDrawRecorded();
++		return true;
++	}
++	return false;
++}
++
+ void CommandBuffer::BeginRendering(const RenderState& state) const {
+ 	const auto count_control = GetRegisters().GetDepthCountControl();
+ 	auto&      occlusion     = m_context.GetOcclusionCounter();
+diff --git a/src/graphics/host_gpu/renderer/depthRenderTarget.h b/src/graphics/host_gpu/renderer/depthRenderTarget.h
+index 8aef86ca..c71cba27 100644
+--- a/src/graphics/host_gpu/renderer/depthRenderTarget.h
++++ b/src/graphics/host_gpu/renderer/depthRenderTarget.h
+@@ -100,6 +100,7 @@ inline vk::ImageAspectFlags DepthReadableAspects(vk::ImageLayout layout) {
+ inline vk::ImageAspectFlags DepthWritableAspects(vk::ImageLayout layout) {
+ 	switch (layout) {
+ 		case vk::ImageLayout::eDepthStencilAttachmentOptimal:
++		case vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT:
+ 			return vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+ 		case vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal:
+ 		case vk::ImageLayout::eDepthAttachmentOptimal: return vk::ImageAspectFlagBits::eDepth;
+@@ -121,13 +122,19 @@ inline vk::ImageAspectFlags DepthWritableAspects(vk::ImageLayout layout) {
+ // fully writable layout, which every later draw can keep.
+ inline vk::ImageLayout depth_stable_attachment_layout(vk::ImageLayout current, bool current_whole,
+                                                       vk::ImageAspectFlags available,
+-                                                      vk::ImageAspectFlags writes) {
++                                                      vk::ImageAspectFlags writes,
++                                                      vk::ImageAspectFlags sampled = {}) {
+ 	const bool has_depth   = static_cast<bool>(available & vk::ImageAspectFlagBits::eDepth);
+ 	const bool has_stencil = static_cast<bool>(available & vk::ImageAspectFlagBits::eStencil);
+ 	bool       standard    = false;
+ 	switch (current) {
+ 		case vk::ImageLayout::eDepthStencilAttachmentOptimal:
+ 		case vk::ImageLayout::eDepthStencilReadOnlyOptimal: standard = true; break;
++		case vk::ImageLayout::eAttachmentFeedbackLoopOptimalEXT:
++			// Do not stay in FeedbackLoop across depth writes/clears: on RADV, FeedbackLoop
++			// disables HTILE compression. Keep it only for non-depth-writing draws.
++			standard = !(writes & vk::ImageAspectFlagBits::eDepth);
++			break;
+ 		case vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal:
+ 		case vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal:
+ 			standard = has_depth && has_stencil;
+@@ -138,7 +145,8 @@ inline vk::ImageLayout depth_stable_attachment_layout(vk::ImageLayout current, b
+ 		case vk::ImageLayout::eStencilReadOnlyOptimal: standard = has_stencil && !has_depth; break;
+ 		default: break;
+ 	}
+-	if (current_whole && standard && !(writes & ~DepthWritableAspects(current))) {
++	if (current_whole && standard && !(writes & ~DepthWritableAspects(current)) &&
++	    !(sampled & ~DepthReadableAspects(current))) {
+ 		return current;
+ 	}
+ 	if (!has_stencil) {
+@@ -147,6 +155,15 @@ inline vk::ImageLayout depth_stable_attachment_layout(vk::ImageLayout current, b
+ 	if (!has_depth) {
+ 		return vk::ImageLayout::eStencilAttachmentOptimal;
+ 	}
++	// When depth is already read-only (e.g. stencil-volume lighting alternating stencil writes
++	// with depth-sampled draws) and this draw only writes stencil, stay depth-read-only so later
++	// depth-sampling draws keep the exact same layout with zero layout transitions.
++	if (writes == vk::ImageAspectFlagBits::eStencil &&
++	    !(sampled & ~vk::ImageAspectFlagBits::eDepth) &&
++	    (current == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
++	     current == vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal)) {
++		return vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal;
++	}
+ 	return vk::ImageLayout::eDepthStencilAttachmentOptimal;
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/fsr4.cpp b/src/graphics/host_gpu/renderer/fsr4.cpp
+index db4d65ed..5c418f95 100644
+--- a/src/graphics/host_gpu/renderer/fsr4.cpp
++++ b/src/graphics/host_gpu/renderer/fsr4.cpp
+@@ -253,6 +253,26 @@ FfxApiResourceDescription DescribeImage(const Image& image, uint32_t additional_
+ 
+ } // namespace
+ 
++namespace Fsr4 {
++
++uint64_t PassHash() {
++	static const uint64_t hash = [] {
++		const char* value = std::getenv("ASTROHYBRID_FSR4_PASS");
++		return value != nullptr ? std::strtoull(value, nullptr, 0) : 0x2936e5eca99d75e7ull;
++	}();
++	return hash;
++}
++
++bool PassLogEnabled() {
++	static const bool enabled = [] {
++		const char* value = std::getenv("ASTROHYBRID_FSR4_PASSLOG");
++		return value != nullptr && value[0] != '\0';
++	}();
++	return enabled;
++}
++
++} // namespace Fsr4
++
+ bool RenderExecutor::TryFsr4Upscale(CommandBuffer& buffer, PreparedBindings& pixel, ImageId output) {
+ 	if (!Fsr4::Requested() || pixel.runtime == nullptr || !*pixel.runtime) {
+ 		return false;
+@@ -260,10 +280,7 @@ bool RenderExecutor::TryFsr4Upscale(CommandBuffer& buffer, PreparedBindings& pix
+ 	// ASTROHYBRID_FSR4_PASSLOG=1: once a second, list every pixel program that writes a
+ 	// 3840x2160 target with the input size from its constants. This shows whether the
+ 	// matched pass covers every frame or shares the upscale with other variants.
+-	static const bool pass_log = [] {
+-		const char* value = std::getenv("ASTROHYBRID_FSR4_PASSLOG");
+-		return value != nullptr && value[0] != '\0';
+-	}();
++	const bool pass_log = Fsr4::PassLogEnabled();
+ 	static const bool pass_log_verbose = [] {
+ 		const char* value = std::getenv("ASTROHYBRID_FSR4_PASSLOG");
+ 		return value != nullptr && std::strcmp(value, "2") == 0;
+diff --git a/src/graphics/host_gpu/renderer/fsr4.h b/src/graphics/host_gpu/renderer/fsr4.h
+index 99e4c911..b5a186e5 100644
+--- a/src/graphics/host_gpu/renderer/fsr4.h
++++ b/src/graphics/host_gpu/renderer/fsr4.h
+@@ -1,6 +1,7 @@
+ #ifndef KYTY_GRAPHICS_HOST_GPU_RENDERER_FSR4_H_
+ #define KYTY_GRAPHICS_HOST_GPU_RENDERER_FSR4_H_
+ 
++#include <cstdint>
+ #include <vector>
+ 
+ // ASTROHYBRID_FSR4=1 (default 0): AMD FidelityFX Super Resolution 4.1.2 through the
+@@ -18,6 +19,8 @@ enum class Provider { None, Fsr3, Fsr4 };
+ 
+ [[nodiscard]] Provider Selected();
+ [[nodiscard]] bool Requested();
++[[nodiscard]] uint64_t PassHash();
++[[nodiscard]] bool PassLogEnabled();
+ void RequiredExtensions(std::vector<const char*>& instance, std::vector<const char*>& device);
+ 
+ // The selected provider's FFX entry points (ffxCreateContext, ffxDestroyContext, ffxDispatch,
+diff --git a/src/graphics/host_gpu/renderer/image/image.cpp b/src/graphics/host_gpu/renderer/image/image.cpp
+index 06af0896..6da4367a 100644
+--- a/src/graphics/host_gpu/renderer/image/image.cpp
++++ b/src/graphics/host_gpu/renderer/image/image.cpp
+@@ -434,14 +434,26 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
+ 		return;
+ 	}
+ 	KYTY_GPU_OP_SITE("image.transition");
+-	const auto transfer_access =
++	constexpr auto transfer_access =
+ 	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
++	constexpr auto color_att_access =
++	    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
++	constexpr auto depth_att_access =
++	    vk::AccessFlagBits2::eDepthStencilAttachmentRead | vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
++	constexpr auto known_narrow = transfer_access | color_att_access | depth_att_access;
+ 	vk::PipelineStageFlags2 destination_stage {};
+ 	if (static_cast<bool>(destination_access & transfer_access)) {
+ 		destination_stage |= vk::PipelineStageFlagBits2::eTransfer;
+ 	}
++	if (static_cast<bool>(destination_access & color_att_access)) {
++		destination_stage |= vk::PipelineStageFlagBits2::eColorAttachmentOutput;
++	}
++	if (static_cast<bool>(destination_access & depth_att_access)) {
++		destination_stage |= vk::PipelineStageFlagBits2::eEarlyFragmentTests |
++		                     vk::PipelineStageFlagBits2::eLateFragmentTests;
++	}
+ 	if (!destination_access ||
+-	    static_cast<bool>(destination_access & ~vk::AccessFlags2 {transfer_access})) {
++	    static_cast<bool>(destination_access & ~known_narrow)) {
+ 		destination_stage |=
+ 		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+index 64a53461..a37b62c9 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+@@ -82,34 +82,6 @@ using BindingKind = ShaderRecompiler::IR::DescriptorBindingKind;
+ 
+ } // namespace
+ 
+-vk::DescriptorType NativeDescriptorType(BindingKind kind) {
+-	const auto image_class = ShaderRecompiler::IR::ImageBindingResourceClass(kind);
+-	if (image_class == ShaderRecompiler::IR::ImageResourceClass::Sampled) {
+-		return vk::DescriptorType::eSampledImage;
+-	}
+-	if (image_class == ShaderRecompiler::IR::ImageResourceClass::Storage) {
+-		return vk::DescriptorType::eStorageImage;
+-	}
+-	switch (kind) {
+-		case BindingKind::Samplers: return vk::DescriptorType::eSampler;
+-		case BindingKind::Buffers:
+-		case BindingKind::Gds:
+-		case BindingKind::BdaPagetable:
+-		case BindingKind::FaultBuffer:
+-		case BindingKind::FlattenedSrt:
+-		case BindingKind::ShaderData:
+-		case BindingKind::MipStats:
+-		case BindingKind::SharedMemory: return vk::DescriptorType::eStorageBuffer;
+-		case BindingKind::UniformBuffers: return vk::DescriptorType::eUniformBuffer;
+-		case BindingKind::Count: EXIT("invalid native descriptor binding kind");
+-	}
+-	EXIT("invalid native descriptor binding kind");
+-}
+-
+-uint32_t NativeDescriptorCount(const ShaderRecompiler::IR::DescriptorBinding& binding) {
+-	return binding.resources.empty() ? 1u : static_cast<uint32_t>(binding.resources.size());
+-}
+-
+ vk::DescriptorImageInfo MakeImageInfo(const TextureBinding& texture, uint32_t element) {
+ 	vk::ImageView view = nullptr;
+ 	if (texture.mip_views.empty()) {
+@@ -209,8 +181,23 @@ static uint64_t StorageRangeCap(const GraphicContext& graphics) {
+ 	return on ? uint64_t {0x7ffffffc} : std::numeric_limits<uint64_t>::max();
+ }
+ 
++struct RebindBufferEnv {
++	BufferCache&   cache;
++	vk::DeviceSize storage_align;
++	vk::DeviceSize uniform_align;
++	uint64_t       max_range;
++	uint64_t       range_cap;
++	vk::Buffer     null_handle;
++	bool           sync_raw_images;
++	bool           fast_read_memo;
++	uint64_t       epoch;
++	uint64_t       tick;
++	uint64_t       bda_epoch;
++};
++
+ static vk::DescriptorBufferInfo
+-NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
++NativeStorageBuffer(RenderContext& context, RebindBufferEnv& env,
++                    const PreparedBindings::BufferSource& source,
+                     const ShaderRecompiler::IR::BufferResource& resource, ShaderType stage,
+                     uint32_t slot, uint32_t& buffer_offset,
+                     const std::vector<GuestRange>* written_ranges, bool uniform_view) {
+@@ -220,17 +207,12 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 	using LookupOutcome = BufferLookupStats::Outcome;
+ 	if (address == 0 || size == 0) {
+ 		BufferLookupStats::AddBinding(LookupOutcome::Null, 0);
+-		return {context.GetBufferCache().GetBuffer(NULL_BUFFER_ID).Handle(), 0, 16};
++		return {env.null_handle, 0, 16};
+ 	}
+-	const auto& graphics  = context.GetGraphics();
+ 	// A buffer bound as a uniform buffer (KYTY_UNIFORM_BUFFERS) meets both offset alignments, so
+ 	// the one base adjustment in shader data serves either view.
+-	const auto  alignment =
+-	    uniform_view ? std::max<vk::DeviceSize>(
+-	                       graphics.StorageMinAlignment(),
+-	                       graphics.GetPhysicalDeviceProperties().limits.minUniformBufferOffsetAlignment)
+-	                 : graphics.StorageMinAlignment();
+-	if (size > graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) {
++	const auto alignment = uniform_view ? env.uniform_align : env.storage_align;
++	if (size > env.max_range) [[unlikely]] {
+ 		EXIT("storage buffer range is unsupported\n");
+ 	}
+ 	// A proven write range narrows what becomes GPU-owned and which images go stale; everything
+@@ -238,13 +220,24 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 	const bool narrowed = resource.written && written_ranges != nullptr;
+ 	// Raw reads synchronize GPU image aliases like formatted ones only with the opt-in setting
+ 	// (upstream 743fdc699 / 470669c67).
+-	const bool sync_images =
+-	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled());
++	const bool sync_images = resource.formatted || (resource.read && env.sync_raw_images);
+ 	const auto lookup_start = BufferLookupStats::Now();
+-	auto [buffer, offset] =
+-	    narrowed ? context.GetBufferCache().ObtainWrittenBuffer(address, size, *written_ranges, id)
+-	             : context.GetBufferCache().ObtainBuffer(address, size, resource.written,
+-	                                                     sync_images, id);
++	std::pair<Buffer*, uint64_t> obtained;
++	if (!resource.written && !sync_images && env.fast_read_memo &&
++	    size < BufferCache::ReadBindingMemoMaxSize) [[likely]] {
++		obtained = env.cache.ObtainReadBindingFast(address, size, id, env.epoch, env.tick,
++		                                           env.bda_epoch);
++	} else {
++		obtained = narrowed ? env.cache.ObtainWrittenBuffer(address, size, *written_ranges, id)
++		                    : env.cache.ObtainBuffer(address, size, resource.written,
++		                                             sync_images, id);
++		if (env.fast_read_memo) {
++			env.epoch     = SyncEpoch::Current();
++			env.tick      = context.GetCommandScheduler().CurrentTick();
++			env.bda_epoch = env.cache.CurrentBdaStructureEpoch();
++		}
++	}
++	auto [buffer, offset] = obtained;
+ 	if (lookup_start != 0) {
+ 		// KYTY_BUFFER_LOOKUP_STATS.
+ 		const auto outcome = BufferLookupStats::TakeOutcome();
+@@ -257,8 +250,7 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 	BufferLookupStats::PartScope descriptor_scope(BufferLookupStats::Part::Descriptor);
+ 	const auto aligned_offset = Common::AlignDown(offset, alignment);
+ 	const auto adjustment     = offset - aligned_offset;
+-	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
+-	if (adjustment >= 256 || size > max_range - adjustment) {
++	if (adjustment >= 256 || size > env.max_range - adjustment) [[unlikely]] {
+ 		EXIT("storage buffer offset adjustment is unsupported\n");
+ 	}
+ 	buffer_offset = static_cast<uint32_t>(adjustment);
+@@ -269,7 +261,7 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 	const auto range =
+ 	    std::min(size + adjustment >= 4u ? Common::AlignDown(size + adjustment, uint64_t {4})
+ 	                                     : size + adjustment,
+-	             StorageRangeCap(graphics));
++	             env.range_cap);
+ 	if (size + adjustment < 4u) {
+ 		// The shaders' dword checks read nothing from it; a device that checks bounds in whole
+ 		// dwords and leaves plain dword loads to that check (HostBufferRobustness) reads its dword.
+@@ -302,7 +294,7 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
+ 		access = "Write";
+ 	}
+ 	SetVulkanObjectNameF(
+-	    graphics.device, result.buffer,
++	    context.GetGraphics().device, result.buffer,
+ 	    "Kyty.{}.StorageBuffer[slot={} guest=0x{:016x} size=0x{:x} access={} formatted={}]",
+ 	    ShaderStageResourceName(stage), slot, address, size, access, resource.formatted);
+ 	return result;
+@@ -1353,7 +1345,8 @@ vk::DescriptorBufferInfo RenderExecutor::UploadShaderData(std::span<const uint32
+ 		if (!UploadDedupTableEnabled()) {
+ 			auto& last = m_upload_site_last[site % m_upload_site_last.size()];
+ 			if (last.allocation.buffer != nullptr && last.tick == tick &&
+-			    std::ranges::equal(data, last.words)) {
++			    last.words.size() == data.size() && last.words[0] == data[0] &&
++			    std::memcmp(data.data(), last.words.data(), data.size_bytes()) == 0) {
+ 				Profiler::CountFrameEvent(Profiler::FrameEvent::ShaderUploadLastHits);
+ 				Profiler::CountFrameEvent(Profiler::FrameEvent::ShaderUploadReuseHits);
+ 				Profiler::CountFrameEvent(Profiler::FrameEvent::ShaderUploadBytesAvoided,
+@@ -1363,7 +1356,8 @@ vk::DescriptorBufferInfo RenderExecutor::UploadShaderData(std::span<const uint32
+ 				return reused(last.allocation);
+ 			}
+ 			const auto allocation = NativeUpload(m_context, data);
+-			last.words.assign(data.begin(), data.end());
++			last.words.resize(data.size());
++			std::memcpy(last.words.data(), data.data(), data.size_bytes());
+ 			last.allocation = allocation;
+ 			// The upload may have submitted (ring wrap): the allocation belongs to the tick after it.
+ 			last.tick = m_context.GetCommandScheduler().CurrentTick();
+@@ -1447,8 +1441,12 @@ void RenderExecutor::BindRenderTarget(ImageId id) {
+ }
+ 
+ void RenderExecutor::ResetBindings() {
++	if (m_bound_images.empty()) {
++		return;
++	}
++	auto& images = m_context.GetTextureCache().m_slot_images;
+ 	for (const auto id: m_bound_images) {
+-		if (auto* image = m_context.GetTextureCache().m_slot_images.try_get(id); image != nullptr) {
++		if (auto* image = images.try_get(id); image != nullptr) {
+ 			image->binding = {};
+ 		}
+ 	}
+@@ -1790,8 +1788,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
+ 			}
+ 		}
+ 	}
+-	if (ShaderRecompiler::IR::FindBinding(
+-	        program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::Gds) != nullptr) {
++	if (program.bindings.HasGds()) {
+ 		prepared.gds.buffer = m_context.GetBufferCache().GetGdsBuffer()->Handle();
+ 		NoteGdsProgram(program, snapshot);
+ 	}
+@@ -1849,12 +1846,13 @@ static void NoteBufferOutOfBoundsMode(const ShaderBufferResource& descriptor, ui
+ 	     descriptor.NumRecords(), address);
+ }
+ 
+-void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
++void RenderExecutor::FindBuffers(PreparedBindings& prepared, bool defer_read_find) {
+ 	KYTY_PROFILER_FUNCTION();
+ 	EXIT_IF(prepared.runtime == nullptr || !*prepared.runtime);
+ 	const auto& program  = *prepared.runtime->program;
+ 	const auto& snapshot = *prepared.runtime->resources;
+ 	auto&       cache    = m_context.GetBufferCache();
++	const bool  can_defer_read = defer_read_find && cache.HasReadBindingMemo();
+ 	const BufferLookupStats::PartScope stats_scope(BufferLookupStats::Part::FindBuffer);
+ 
+ 	prepared.buffer_sources.clear();
+@@ -1957,11 +1955,16 @@ void RenderExecutor::FindBuffers(PreparedBindings& prepared) {
+ 			// decode the V# here, so the plan and serial ranges above stay as they are.
+ 			size = unbounded_read_limit;
+ 		}
+-		if (prefetch_at_find) {
+-			const auto& resource = program.info.buffers[i];
+-			if (!resource.written && !resource.formatted) {
+-				cache.PrefetchReadBindingHint(address, size);
+-			}
++		const auto& resource = program.info.buffers[i];
++		const bool  plain_read = !resource.written && !resource.formatted;
++		if (prefetch_at_find && plain_read) {
++			cache.PrefetchReadBindingHint(address, size);
++		}
++		if (can_defer_read && plain_read && size < BufferCache::ReadBindingMemoMaxSize) {
++			// Deferred to ObtainReadBindingMemo: memo hits and stream copies never need FindBuffer;
++			// misses resolve via page table or ObtainBufferNow (RebindAfterJoin catches any join).
++			prepared.buffer_sources.push_back({address, size, NULL_BUFFER_ID});
++			continue;
+ 		}
+ 		BufferLookupStats::PartScope find_scope(BufferLookupStats::Part::FindCall);
+ 		prepared.buffer_sources.push_back({address, size, cache.FindBuffer(address, size)});
+@@ -2261,8 +2264,26 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 	}
+ 	prefetch_scope.Stop();
+ 	CommitStats::StepMark(CommitStats::Step::RbHead);
+-	const auto* uniform_binding = ShaderRecompiler::IR::FindBinding(
+-	    program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::UniformBuffers);
++	const auto& graphics      = m_context.GetGraphics();
++	const auto& limits        = graphics.GetPhysicalDeviceProperties().limits;
++	const auto  storage_align = graphics.StorageMinAlignment();
++	const bool  fast_read_memo =
++	    cache.HasReadBindingMemo() && GuestGpu::IsGpuThread() &&
++	    !m_context.GetCommandScheduler().Current().IsInvalid();
++	RebindBufferEnv env {
++	    .cache           = cache,
++	    .storage_align   = storage_align,
++	    .uniform_align   = std::max<vk::DeviceSize>(storage_align, limits.minUniformBufferOffsetAlignment),
++	    .max_range       = limits.maxStorageBufferRange,
++	    .range_cap       = StorageRangeCap(graphics),
++	    .null_handle     = cache.GetBuffer(NULL_BUFFER_ID).Handle(),
++	    .sync_raw_images = Config::SyncRawImageBuffersEnabled(),
++	    .fast_read_memo  = fast_read_memo,
++	    .epoch           = fast_read_memo ? SyncEpoch::Current() : 0u,
++	    .tick            = fast_read_memo ? m_context.GetCommandScheduler().CurrentTick() : 0u,
++	    .bda_epoch       = fast_read_memo ? cache.CurrentBdaStructureEpoch() : 0u,
++	};
++	const uint64_t uniform_mask = layout.uniform_buffer_mask;
+ 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+ 		uint32_t buffer_offset = 0;
+ 		const std::vector<GuestRange>* written = nullptr;
+@@ -2276,9 +2297,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 				                           BufferLookupStats::Now() - ranges_start);
+ 			}
+ 		}
+-		const bool uniform_view = uniform_binding != nullptr &&
+-		                          std::ranges::binary_search(uniform_binding->resources, i);
+-		prepared.buffers.push_back(NativeStorageBuffer(m_context, prepared.buffer_sources[i],
++		const bool uniform_view = i < 64u && ((uniform_mask >> i) & 1u) != 0u;
++		prepared.buffers.push_back(NativeStorageBuffer(m_context, env, prepared.buffer_sources[i],
+ 		                                               program.info.buffers[i], program.stage, i,
+ 		                                               buffer_offset, written, uniform_view));
+ 		pack_memory_offset(i, buffer_offset);
+@@ -2295,14 +2315,12 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+ 	// Upload sites: stage type and table kind (the dedup checks the site's last entry first).
+ 	const auto site = static_cast<uint32_t>(program.stage) * 2u;
+ 	prepared.fresh_upload = false;
+-	if (ShaderRecompiler::IR::FindBinding(
+-	        layout, ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt) != nullptr) {
++	if (layout.HasFlattenedSrt()) {
+ 		bool fresh             = false;
+ 		prepared.flattened_srt = UploadShaderData(snapshot.flattened_srt, site, &fresh);
+ 		prepared.fresh_upload |= fresh;
+ 	}
+-	if (ShaderRecompiler::IR::FindBinding(
+-	        program.bindings, ShaderRecompiler::IR::DescriptorBindingKind::ShaderData) != nullptr) {
++	if (layout.HasShaderData()) {
+ 		bool fresh                  = false;
+ 		prepared.shader_data_buffer = UploadShaderData(prepared.shader_data, site + 1u, &fresh);
+ 		prepared.fresh_upload |= fresh;
+@@ -2517,10 +2535,14 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const>
+                                              std::span<RenderColorInfo> colors, bool keep_images) {
+ 	bool uses_dma = false;
+ 	bool uses_bvh = false;
++	for (const auto* stage: stages) {
++		const auto& info = stage->runtime->program->info;
++		uses_dma |= info.uses_dma;
++		uses_bvh |= info.uses_bvh;
++	}
++	const bool defer_read_find = !uses_dma && RebindAfterJoinEnabled();
+ 	for (auto* stage: stages) {
+-		FindBuffers(*stage);
+-		uses_dma |= stage->runtime->program->info.uses_dma;
+-		uses_bvh |= stage->runtime->program->info.uses_bvh;
++		FindBuffers(*stage, defer_read_find);
+ 	}
+ 	CommitStats::StepMark(CommitStats::Step::FindBuffers);
+ 	if (uses_dma) {
+@@ -2628,7 +2650,8 @@ static void CountDescriptorPushMiss(int32_t result, std::span<const vk::WriteDes
+ 	}
+ 	switch (kind) {
+ 		case BindingKind::Samplers: Profiler::CountFrameEvent(Event::DescriptorPushMissSampler); break;
+-		case BindingKind::Buffers: Profiler::CountFrameEvent(Event::DescriptorPushMissBuffer); break;
++		case BindingKind::Buffers:
++		case BindingKind::ReadOnlyBuffers: Profiler::CountFrameEvent(Event::DescriptorPushMissBuffer); break;
+ 		case BindingKind::FlattenedSrt:
+ 		case BindingKind::ShaderData: Profiler::CountFrameEvent(Event::DescriptorPushMissUpload); break;
+ 		default: Profiler::CountFrameEvent(Event::DescriptorPushMissOther); break;
+@@ -2758,7 +2781,8 @@ private:
+ 				const auto& write = writes[i];
+ 				const auto  kind  = kind_of(write);
+ 				const bool  table = kind == BindingKind::FlattenedSrt || kind == BindingKind::ShaderData;
+-				if (write.pBufferInfo == nullptr || (tables ? !table : kind != BindingKind::Buffers)) {
++				if (write.pBufferInfo == nullptr ||
++				    (tables ? !table : (kind != BindingKind::Buffers && kind != BindingKind::ReadOnlyBuffers))) {
+ 					continue;
+ 				}
+ 				masked[i] = std::min(write.descriptorCount, budget);
+@@ -2859,7 +2883,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 	size_t descriptor_count = 0;
+ 	size_t write_count      = 0;
+ 	ShaderRecompiler::IR::PushData push_data;
+-	bool                           has_push_data = false;
++	uint32_t                       push_end_dword = 0;
+ 	constexpr auto                 GraphicsStages =
+ 	    vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eMeshEXT |
+ 	    vk::ShaderStageFlagBits::eTessellationControl |
+@@ -2873,9 +2897,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 		const auto& program = *prepared->runtime->program;
+ 		mesh_stage |= program.stage == ShaderType::Mesh;
+ 		write_count += program.bindings.descriptors.size();
+-		for (const auto& binding: program.bindings.descriptors) {
+-			descriptor_count += NativeDescriptorCount(binding);
+-		}
++		descriptor_count += program.bindings.total_descriptors;
+ 		const auto shader_stage = NativeShaderStage(program.stage);
+ 		push_stages |= shader_stage;
+ 		EXIT_IF((pipeline_bind_point == vk::PipelineBindPoint::eGraphics &&
+@@ -2883,12 +2905,6 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 		        (pipeline_bind_point == vk::PipelineBindPoint::eCompute &&
+ 		         shader_stage != vk::ShaderStageFlagBits::eCompute));
+ 	}
+-	m_descriptor_buffers.clear();
+-	m_descriptor_images.clear();
+-	m_descriptor_writes.clear();
+-	m_descriptor_buffers.reserve(descriptor_count);
+-	m_descriptor_images.reserve(descriptor_count);
+-	m_descriptor_writes.reserve(write_count);
+ 	// KYTY_DRAW_RUN_PUSH: a continuation pushes only its per-draw descriptors; its image and sampler
+ 	// descriptors are the previous draw's, still in effect (RenderExecutor::DrawRunPartialPush).
+ 	const bool partial = keep_images && pipeline_bind_point == vk::PipelineBindPoint::eGraphics &&
+@@ -2897,21 +2913,31 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 		OwnedCounters::Add(DrawRun::GetTotals().partial_pushes, 1);
+ 	}
+ 	CommitStats::StepMark(CommitStats::Step::CbHead);
+-	// KYTY_DIRECT_PUSH: a push the shadow is known to miss (a stage's tables were uploaded for this
+-	// command, KYTY_PUSH_SHADOW_FRESH_SKIP) is written in place into the recorder's packet below
+-	// instead of through vk::WriteDescriptorSet arrays (CommandBuffer::PushDescriptorsInPlace).
+-	const bool known_miss_push =
+-	    PushShadowFreshSkipEnabled() &&
+-	    std::ranges::any_of(prepared_bindings, [](const auto* prepared) { return prepared->fresh_upload; });
++	// KYTY_DIRECT_PUSH: write push descriptor records and infos straight into the recorder's
++	// packet (CommandBuffer::PushDescriptorsInPlace) for all push-descriptor commits instead of
++	// building temporary vk::WriteDescriptorSet arrays and shadow-comparing pushes that never hit.
+ 	const int  direct_mode = DirectPushMode();
+ 	// The HUD-less composite repeat (Fsr::HudlessComposite) keeps a copy of the arrays: no direct push.
+-	const bool direct_push = direct_mode == 1 && pipeline.uses_push_descriptors && known_miss_push &&
++	const bool direct_push = direct_mode == 1 && pipeline.uses_push_descriptors &&
+ 	                         !DescriptorOffsetAuditEnabled() && m_hud_ui < 0;
++	const auto max_uniform_range = std::min<vk::DeviceSize>(
++	    ShaderRecompiler::IR::UniformBufferBytes,
++	    m_context.GetGraphics().GetPhysicalDeviceProperties().limits.maxUniformBufferRange);
++	if (!direct_push) {
++		m_descriptor_buffers.clear();
++		m_descriptor_images.clear();
++		m_descriptor_writes.clear();
++		m_descriptor_buffers.reserve(descriptor_count);
++		m_descriptor_images.reserve(descriptor_count);
++		m_descriptor_writes.reserve(write_count);
++	}
+ 	// The stage's descriptor writes, built into m_descriptor_writes/_buffers/_images.
+ 	const auto build_stage = [&](PreparedBindings& descriptors) {
+ 		const auto& program = *descriptors.runtime->program;
+ 		const CommitStats::SubScope build_scope(CommitStats::Sub::DescBuild);
+-		m_image_occurrences.assign(descriptors.images.size(), 0);
++		if (!partial) {
++			m_image_occurrences.assign(descriptors.images.size(), 0);
++		}
+ 		for (const auto& binding: program.bindings.descriptors) {
+ 			if (partial && (binding.kind == BindingKind::Samplers ||
+ 			                ShaderRecompiler::IR::ImageBindingResourceClass(binding.kind) !=
+@@ -2928,13 +2954,14 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 			    ShaderRecompiler::IR::ImageResourceClass::None) {
+ 				for (const auto resource: binding.resources) {
+ 					m_descriptor_images.push_back(MakeImageInfo(
+-					    descriptors.images.at(resource), m_image_occurrences.at(resource)++));
++					    descriptors.images[resource], m_image_occurrences[resource]++));
+ 				}
+ 			} else {
+ 				switch (binding.kind) {
+ 					case BindingKind::Buffers:
++					case BindingKind::ReadOnlyBuffers:
+ 						for (const auto resource: binding.resources) {
+-							const auto& view = descriptors.buffers.at(resource);
++							const auto& view = descriptors.buffers[resource];
+ 							EXIT_IF(view.buffer == nullptr);
+ 							m_descriptor_buffers.push_back(view);
+ 						}
+@@ -2942,15 +2969,10 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 					case BindingKind::UniformBuffers: {
+ 						// KYTY_UNIFORM_BUFFERS: the storage view, its range cut to the uniform
+ 						// array the shader declares (constant reads stay inside it).
+-						const auto max_range = std::min<vk::DeviceSize>(
+-						    ShaderRecompiler::IR::UniformBufferBytes,
+-						    m_context.GetGraphics()
+-						        .GetPhysicalDeviceProperties()
+-						        .limits.maxUniformBufferRange);
+ 						for (const auto resource: binding.resources) {
+-							auto view = descriptors.buffers.at(resource);
++							auto view = descriptors.buffers[resource];
+ 							EXIT_IF(view.buffer == nullptr);
+-							view.range = std::min(view.range, max_range);
++							view.range = std::min(view.range, max_uniform_range);
+ 							m_descriptor_buffers.push_back(view);
+ 						}
+ 						break;
+@@ -3028,11 +3050,13 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 		direct_writes = 0;
+ 		direct_infos  = 0;
+ 		for (const auto* prepared: prepared_bindings) {
+-			for (const auto& binding: prepared->runtime->program->bindings.descriptors) {
+-				if (!direct_skips(binding.kind)) {
+-					direct_writes++;
+-					direct_infos += NativeDescriptorCount(binding);
+-				}
++			const auto& b = prepared->runtime->program->bindings;
++			if (partial) {
++				direct_writes += b.partial_writes;
++				direct_infos += b.partial_descriptors;
++			} else {
++				direct_writes += static_cast<uint32_t>(b.descriptors.size());
++				direct_infos += b.total_descriptors;
+ 			}
+ 		}
+ 	};
+@@ -3044,26 +3068,27 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 			static_assert(sizeof(info) == sizeof(CommandStream::DescriptorInfo));
+ 			EXIT_IF(info_index == direct_infos);
+ 			// Field by field: a vk::DescriptorImageInfo's padding after imageLayout stays zero.
+-			CommandStream::DescriptorInfo out {};
++			auto& out = infos[info_index++];
+ 			if constexpr (std::is_same_v<std::decay_t<decltype(info)>, vk::DescriptorImageInfo>) {
+ 				const auto sampler = static_cast<VkSampler>(info.sampler);
+ 				const auto view    = static_cast<VkImageView>(info.imageView);
+ 				const auto layout  = static_cast<VkImageLayout>(info.imageLayout);
+ 				std::memcpy(&out.words[0], &sampler, sizeof(sampler));
+ 				std::memcpy(&out.words[1], &view, sizeof(view));
+-				std::memcpy(&out.words[2], &layout, sizeof(layout));
++				out.words[2] = static_cast<uint64_t>(static_cast<uint32_t>(layout));
+ 			} else {
+ 				const auto handle = static_cast<VkBuffer>(info.buffer);
+ 				std::memcpy(&out.words[0], &handle, sizeof(handle));
+ 				out.words[1] = info.offset;
+ 				out.words[2] = info.range;
+ 			}
+-			std::memcpy(infos + info_index++, &out, sizeof(out));
+ 		};
+ 		for (auto* prepared: prepared_bindings) {
+ 			auto&       descriptors = *prepared;
+ 			const auto& program     = *descriptors.runtime->program;
+-			m_image_occurrences.assign(descriptors.images.size(), 0);
++			if (!partial) {
++				m_image_occurrences.assign(descriptors.images.size(), 0);
++			}
+ 			for (const auto& binding: program.bindings.descriptors) {
+ 				if (direct_skips(binding.kind)) {
+ 					continue;
+@@ -3077,32 +3102,28 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 				record.type     = NativeDescriptorType(binding.kind);
+ 				record.is_image = image_class || binding.kind == BindingKind::Samplers ? 1u : 0u;
+ 				EXIT_IF(record_index == direct_writes);
+-				std::memcpy(records + record_index++, &record, sizeof(record));
++				records[record_index++] = record;
+ 				const auto first = info_index;
+ 				if (image_class) {
+ 					for (const auto resource: binding.resources) {
+-						put(MakeImageInfo(descriptors.images.at(resource),
+-						                  m_image_occurrences.at(resource)++));
++						put(MakeImageInfo(descriptors.images[resource],
++						                  m_image_occurrences[resource]++));
+ 					}
+ 				} else {
+ 					switch (binding.kind) {
+ 						case BindingKind::Buffers:
++						case BindingKind::ReadOnlyBuffers:
+ 							for (const auto resource: binding.resources) {
+-								const auto& view = descriptors.buffers.at(resource);
++								const auto& view = descriptors.buffers[resource];
+ 								EXIT_IF(view.buffer == nullptr);
+ 								put(view);
+ 							}
+ 							break;
+ 						case BindingKind::UniformBuffers: {
+-							const auto max_range = std::min<vk::DeviceSize>(
+-							    ShaderRecompiler::IR::UniformBufferBytes,
+-							    m_context.GetGraphics()
+-							        .GetPhysicalDeviceProperties()
+-							        .limits.maxUniformBufferRange);
+ 							for (const auto resource: binding.resources) {
+-								auto view = descriptors.buffers.at(resource);
++								auto view = descriptors.buffers[resource];
+ 								EXIT_IF(view.buffer == nullptr);
+-								view.range = std::min(view.range, max_range);
++								view.range = std::min(view.range, max_uniform_range);
+ 								put(view);
+ 							}
+ 							break;
+@@ -3141,7 +3162,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 						}
+ 						case BindingKind::Samplers:
+ 							for (const auto resource: binding.resources) {
+-								const auto sampler = descriptors.samplers.at(resource);
++								const auto sampler = descriptors.samplers[resource];
+ 								EXIT_IF(sampler == nullptr);
+ 								put(vk::DescriptorImageInfo(sampler, nullptr, vk::ImageLayout::eUndefined));
+ 							}
+@@ -3168,33 +3189,36 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 		const auto  shader_stage  = NativeShaderStage(program.stage);
+ 		const auto  shader_stages = ShaderPipelineStages(shader_stage);
+ 		if (descriptors.gds.buffer != nullptr) {
+-			KYTY_GPU_OP_SITE("descriptors.gds_barrier");
+-			const auto barrier = MakeGdsDependency(descriptors.gds.buffer);
+-			constexpr auto source_stages =
+-			    vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eTransfer |
+-			    vk::PipelineStageFlagBits::eAllGraphics | vk::PipelineStageFlagBits::eComputeShader;
+-			if (BarrierBatchEnabled()) {
+-				// Sync1 masks share their bit values with the synchronization2 ones.
+-				vk::BufferMemoryBarrier2 barrier2 {};
+-				barrier2.srcStageMask = vk::PipelineStageFlags2(
+-				    static_cast<VkPipelineStageFlags2>(VkPipelineStageFlags(source_stages)));
+-				barrier2.srcAccessMask = vk::AccessFlags2(
+-				    static_cast<VkAccessFlags2>(VkAccessFlags(barrier.srcAccessMask)));
+-				barrier2.dstStageMask = vk::PipelineStageFlags2(
+-				    static_cast<VkPipelineStageFlags2>(VkPipelineStageFlags(shader_stages)));
+-				barrier2.dstAccessMask = vk::AccessFlags2(
+-				    static_cast<VkAccessFlags2>(VkAccessFlags(barrier.dstAccessMask)));
+-				barrier2.srcQueueFamilyIndex = barrier.srcQueueFamilyIndex;
+-				barrier2.dstQueueFamilyIndex = barrier.dstQueueFamilyIndex;
+-				barrier2.buffer              = barrier.buffer;
+-				barrier2.offset              = barrier.offset;
+-				barrier2.size                = barrier.size;
+-				buffer.RequestBufferBarrier(barrier2, BarrierOrigin::Gds);
+-			} else {
+-				buffer.EndRendering();
+-				buffer.StateHandle().pipelineBarrier(source_stages, shader_stages,
+-				                                     vk::DependencyFlags {}, 0, nullptr, 1, &barrier,
+-				                                     0, nullptr);
++			const auto shader_stages2 = vk::PipelineStageFlags2(
++			    static_cast<VkPipelineStageFlags2>(VkPipelineStageFlags(shader_stages)));
++			if (!buffer.IsGdsSyncedInActivePass(shader_stages2)) {
++				KYTY_GPU_OP_SITE("descriptors.gds_barrier");
++				const auto barrier = MakeGdsDependency(descriptors.gds.buffer);
++				constexpr auto source_stages =
++				    vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eTransfer |
++				    vk::PipelineStageFlagBits::eAllGraphics | vk::PipelineStageFlagBits::eComputeShader;
++				if (BarrierBatchEnabled()) {
++					// Sync1 masks share their bit values with the synchronization2 ones.
++					vk::BufferMemoryBarrier2 barrier2 {};
++					barrier2.srcStageMask = vk::PipelineStageFlags2(
++					    static_cast<VkPipelineStageFlags2>(VkPipelineStageFlags(source_stages)));
++					barrier2.srcAccessMask = vk::AccessFlags2(
++					    static_cast<VkAccessFlags2>(VkAccessFlags(barrier.srcAccessMask)));
++					barrier2.dstStageMask  = shader_stages2;
++					barrier2.dstAccessMask = vk::AccessFlags2(
++					    static_cast<VkAccessFlags2>(VkAccessFlags(barrier.dstAccessMask)));
++					barrier2.srcQueueFamilyIndex = barrier.srcQueueFamilyIndex;
++					barrier2.dstQueueFamilyIndex = barrier.dstQueueFamilyIndex;
++					barrier2.buffer              = barrier.buffer;
++					barrier2.offset              = barrier.offset;
++					barrier2.size                = barrier.size;
++					buffer.RequestBufferBarrier(barrier2, BarrierOrigin::Gds);
++				} else {
++					buffer.EndRendering();
++					buffer.StateHandle().pipelineBarrier(source_stages, shader_stages,
++					                                     vk::DependencyFlags {}, 0, nullptr, 1,
++					                                     &barrier, 0, nullptr);
++				}
+ 			}
+ 		}
+ 
+@@ -3262,16 +3286,17 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 		const auto shader_data_dwords = program.bindings.ShaderDataDwords();
+ 		EXIT_IF(prepared->shader_data.size() != shader_data_dwords);
+ 		if (program.bindings.UsesPushData()) {
+-			std::ranges::copy(prepared->shader_data,
+-			                  push_data.dwords.begin() + program.bindings.push_data_start_dword);
+-			has_push_data = true;
++			const auto start = program.bindings.push_data_start_dword;
++			std::ranges::copy(prepared->shader_data, push_data.dwords.begin() + start);
++			push_end_dword = std::max(push_end_dword, start + shader_data_dwords);
+ 		}
+ 		CommitStats::StepMark(CommitStats::Step::CbBuild);
+ 	}
+ 
+-	if (has_push_data) {
++	if (push_end_dword != 0u) {
+ 		const CommitStats::SubScope push_scope(CommitStats::Sub::PushConst);
+-		buffer.PushConstants(pipeline.pipeline_layout, push_stages, sizeof(push_data),
++		buffer.PushConstants(pipeline.pipeline_layout, push_stages,
++		                     push_end_dword * static_cast<uint32_t>(sizeof(uint32_t)),
+ 		                     push_data.dwords.data());
+ 	}
+ 	bool pushed_in_place = false;
+@@ -3285,11 +3310,17 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 			CountDescriptorPushMiss(CommandBuffer::PushMissFresh, {});
+ 		} else {
+ 			// Not encoding (a direct window) or verifying the stream: the arrays after all.
++			m_descriptor_buffers.clear();
++			m_descriptor_images.clear();
++			m_descriptor_writes.clear();
++			m_descriptor_buffers.reserve(descriptor_count);
++			m_descriptor_images.reserve(descriptor_count);
++			m_descriptor_writes.reserve(write_count);
+ 			for (auto* prepared: prepared_bindings) {
+ 				build_stage(*prepared);
+ 			}
+ 		}
+-	} else if (direct_mode == 2 && pipeline.uses_push_descriptors && known_miss_push) {
++	} else if (direct_mode == 2 && pipeline.uses_push_descriptors) {
+ 		// KYTY_DIRECT_PUSH=verify: the records and infos the arrays encode (PutDescriptorWrites).
+ 		count_direct();
+ 		static thread_local std::vector<CommandStream::DescriptorWriteRecord> records;
+@@ -3361,7 +3392,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+ 		buffer.InvalidatePushConstants();
+ 	}
+ 
+-	if (!m_descriptor_writes.empty()) {
++	if (!pushed_in_place && !m_descriptor_writes.empty()) {
+ 		EXIT_IF(pipeline.descriptor_set_layout == nullptr);
+ 		if (DescriptorOffsetAuditEnabled()) [[unlikely]] {
+ 			// Draws and dispatches are recorded under the render mutex, one at a time.
+diff --git a/src/graphics/host_gpu/renderer/pipeline/descriptors.h b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+index 810269d2..c9e4ff20 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/descriptors.h
++++ b/src/graphics/host_gpu/renderer/pipeline/descriptors.h
+@@ -115,10 +115,53 @@ bool WriteMipStatsFields(const ShaderRecompiler::IR::CompiledShaderInfo& program
+ NullTextureDesc(const ShaderRecompiler::IR::ImageResource& resource,
+                 TextureCache::BindingType binding);
+ 
+-[[nodiscard]] vk::DescriptorType
+-NativeDescriptorType(ShaderRecompiler::IR::DescriptorBindingKind kind);
+-[[nodiscard]] uint32_t
+-NativeDescriptorCount(const ShaderRecompiler::IR::DescriptorBinding& binding);
++[[nodiscard]] constexpr vk::DescriptorType
++NativeDescriptorTypeSlow(ShaderRecompiler::IR::DescriptorBindingKind kind) noexcept {
++	using BindingKind = ShaderRecompiler::IR::DescriptorBindingKind;
++	const auto image_class = ShaderRecompiler::IR::ImageBindingResourceClass(kind);
++	if (image_class == ShaderRecompiler::IR::ImageResourceClass::Sampled) {
++		return vk::DescriptorType::eSampledImage;
++	}
++	if (image_class == ShaderRecompiler::IR::ImageResourceClass::Storage) {
++		return vk::DescriptorType::eStorageImage;
++	}
++	switch (kind) {
++		case BindingKind::Samplers: return vk::DescriptorType::eSampler;
++		case BindingKind::Buffers:
++		case BindingKind::ReadOnlyBuffers:
++		case BindingKind::Gds:
++		case BindingKind::BdaPagetable:
++		case BindingKind::FaultBuffer:
++		case BindingKind::FlattenedSrt:
++		case BindingKind::ShaderData:
++		case BindingKind::MipStats:
++		case BindingKind::SharedMemory: return vk::DescriptorType::eStorageBuffer;
++		case BindingKind::UniformBuffers: return vk::DescriptorType::eUniformBuffer;
++		case BindingKind::Count: return vk::DescriptorType {};
++	}
++	return vk::DescriptorType {};
++}
++
++inline constexpr auto kNativeDescriptorTypes = []() constexpr {
++	constexpr size_t Count = static_cast<size_t>(ShaderRecompiler::IR::DescriptorBindingKind::Count);
++	std::array<vk::DescriptorType, Count> table {};
++	for (size_t i = 0; i < Count; ++i) {
++		table[i] = NativeDescriptorTypeSlow(static_cast<ShaderRecompiler::IR::DescriptorBindingKind>(i));
++	}
++	return table;
++}();
++
++[[nodiscard]] inline vk::DescriptorType
++NativeDescriptorType(ShaderRecompiler::IR::DescriptorBindingKind kind) {
++	const auto index = static_cast<size_t>(kind);
++	EXIT_IF(index >= kNativeDescriptorTypes.size());
++	return kNativeDescriptorTypes[index];
++}
++
++[[nodiscard]] inline uint32_t
++NativeDescriptorCount(const ShaderRecompiler::IR::DescriptorBinding& binding) noexcept {
++	return binding.resources.empty() ? 1u : static_cast<uint32_t>(binding.resources.size());
++}
+ [[nodiscard]] vk::DescriptorImageInfo MakeImageInfo(const TextureBinding& texture,
+                                                     uint32_t              element = 0);
+ 
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+index e6a21a25..f8b084b8 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
+@@ -2681,7 +2681,8 @@ struct PipelineCache::ProgramCache {
+ 		                  a.user_data_count == b.user_data_count &&
+ 		                  a.scratch_dwords == b.scratch_dwords &&
+ 		                  a.param_export_mask == b.param_export_mask &&
+-		                  a.has_address_writes == b.has_address_writes && a.info == b.info &&
++		                  a.has_address_writes == b.has_address_writes &&
++		                  a.lane_local == b.lane_local && a.info == b.info &&
+ 		                  a.bindings == b.bindings && a.write_ranges == b.write_ranges;
+ 		if (same) {
+ 			return true;
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineLibrary.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineLibrary.cpp
+index 840162ad..1b0c50c8 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineLibrary.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineLibrary.cpp
+@@ -217,6 +217,13 @@ GraphicsPipelineLibrary::Create(const vk::GraphicsPipelineCreateInfo& info,
+ 		KeyWriter key(pr_key);
+ 		key.U32(0x5052u);
+ 		key.Handle(s.m_vertex_module);
++		for (size_t i = 0; i < s.m_stages.size(); ++i) {
++			if (s.m_stages[i].module == s.m_vertex_module) {
++				key.Flags(s.m_stages[i].flags);
++				key.U32(s.m_stage_subgroups[i].requiredSubgroupSize);
++				break;
++			}
++		}
+ 		key.Words(layout_signature);
+ 		key.U32(s.m_rendering.viewMask);
+ 		key.U32(s.m_viewport.viewportCount);
+@@ -246,6 +253,13 @@ GraphicsPipelineLibrary::Create(const vk::GraphicsPipelineCreateInfo& info,
+ 		KeyWriter key(fs_key);
+ 		key.U32(0x4653u);
+ 		key.Handle(s.m_fragment_module);
++		for (size_t i = 0; i < s.m_stages.size(); ++i) {
++			if (s.m_stages[i].stage == vk::ShaderStageFlagBits::eFragment) {
++				key.Flags(s.m_stages[i].flags);
++				key.U32(s.m_stage_subgroups[i].requiredSubgroupSize);
++				break;
++			}
++		}
+ 		key.Words(layout_signature);
+ 		key.U32(s.m_rendering.viewMask);
+ 		key.U32(s.m_has_depth_stencil ? 1u : 0u);
+diff --git a/src/graphics/host_gpu/renderer/pipeline/pipelineSnapshot.cpp b/src/graphics/host_gpu/renderer/pipeline/pipelineSnapshot.cpp
+index 792866a7..3f1aac24 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/pipelineSnapshot.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/pipelineSnapshot.cpp
+@@ -56,14 +56,16 @@ GraphicsPipelineSnapshot::Capture(const vk::GraphicsPipelineCreateInfo& info, bo
+ 		uint32_t    subgroup = 0;
+ 		if (stage.pNext != nullptr) {
+ 			const auto* next = Next(stage.pNext);
+-			if (!s.m_mesh || next->sType != vk::StructureType::ePipelineShaderStageRequiredSubgroupSizeCreateInfo ||
++			if (next->sType != vk::StructureType::ePipelineShaderStageRequiredSubgroupSizeCreateInfo ||
+ 			    next->pNext != nullptr) {
+ 				return nullptr;
+ 			}
+ 			subgroup = reinterpret_cast<const vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo*>(next)
+ 			               ->requiredSubgroupSize;
+ 		}
+-		if (stage.flags != vk::PipelineShaderStageCreateFlags {} ||
++		constexpr auto allowed_stage_flags =
++		    vk::PipelineShaderStageCreateFlags {vk::PipelineShaderStageCreateFlagBits::eAllowVaryingSubgroupSize};
++		if ((stage.flags & ~allowed_stage_flags) != vk::PipelineShaderStageCreateFlags {} ||
+ 		    stage.pSpecializationInfo != nullptr || stage.module == nullptr ||
+ 		    stage.pName == nullptr) {
+ 			return nullptr;
+@@ -243,7 +245,7 @@ void GraphicsPipelineSnapshot::Wire() {
+ 
+ namespace {
+ 
+-constexpr uint32_t SnapshotMagic = 0x324e5350u; // "PSN2"
++constexpr uint32_t SnapshotMagic = 0x334e5350u; // "PSN3"
+ constexpr uint32_t SnapshotEnd   = 0x00444e45u; // "END"
+ 
+ class WordWriter {
+@@ -359,6 +361,7 @@ bool GraphicsPipelineSnapshot::Serialize(std::vector<uint32_t>& out, const Modul
+ 		const auto hash = module_hash(m_stages[i].module);
+ 		if (hash == 0) return false;
+ 		w.Flags(vk::ShaderStageFlags(m_stages[i].stage));
++		w.Flags(m_stages[i].flags);
+ 		w.U64(hash);
+ 		w.Text(m_stage_names[i]);
+ 		w.U32(m_stage_subgroups[i].requiredSubgroupSize);
+@@ -457,6 +460,7 @@ GraphicsPipelineSnapshot::Deserialize(std::span<const uint32_t> words, const Mod
+ 	for (auto n = r.Count(2); n != 0; --n) {
+ 		vk::PipelineShaderStageCreateInfo stage {};
+ 		stage.stage       = static_cast<vk::ShaderStageFlagBits>(r.U32());
++		stage.flags       = static_cast<vk::PipelineShaderStageCreateFlags>(r.U32());
+ 		const auto hash   = r.U64();
+ 		auto       name   = r.Text();
+ 		s.m_stage_subgroups.push_back({.requiredSubgroupSize = r.U32()});
+diff --git a/src/graphics/host_gpu/renderer/pipeline/shaders.cpp b/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
+index bde7725c..62be5c8a 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
+@@ -281,14 +281,27 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 	// (FinishMeshStage) agree. NVIDIA has one subgroup size and chains nothing.
+ 	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo stage_subgroup_sizes[4] {};
+ 	for (uint32_t index = 0; index < shader_stage_count; index++) {
+-		auto&      stage   = shader_stages[index];
+-		const bool is_mesh = stage.stage == vk::ShaderStageFlagBits::eMeshEXT;
++		auto&      stage     = shader_stages[index];
++		const bool is_mesh   = stage.stage == vk::ShaderStageFlagBits::eMeshEXT;
++		const bool is_vertex = stage.stage == vk::ShaderStageFlagBits::eVertex;
++		if (is_vertex) {
++			if (vs_input_info.stage &&
++			    (vs_input_info.stage.program->lane_local ||
++			     (graphics.ge_wave32_forced && vs_input_info.stage.program->wave_size == 32u)) &&
++			    graphics.subgroup_size_control_enabled) {
++				stage.flags |= vk::PipelineShaderStageCreateFlagBits::eAllowVaryingSubgroupSize;
++			}
++			continue;
++		}
+ 		if (!is_mesh && (stage.stage != vk::ShaderStageFlagBits::eFragment || !ps_input_info->stage)) {
+ 			continue;
+ 		}
+-		const auto wave_size = is_mesh ? vs_input_info.mesh.wave_size
+-		                               : ps_input_info->stage.program->wave_size;
+-		const auto required  = graphics.GraphicsSubgroupSize(stage.stage, wave_size);
++		const auto wave_size =
++		    is_mesh
++		        ? ((vs_input_info.stage && vs_input_info.stage.program->lane_local) ? 32u
++		                                                                             : vs_input_info.mesh.wave_size)
++		        : (ps_input_info->stage.program->lane_local ? 32u : ps_input_info->stage.program->wave_size);
++		const auto required = graphics.GraphicsSubgroupSize(stage.stage, wave_size);
+ 		if (required != 0) {
+ 			stage_subgroup_sizes[index].requiredSubgroupSize = required;
+ 			stage.pNext                                      = &stage_subgroup_sizes[index];
+@@ -661,8 +674,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 	EXIT_IF(!input_info.stage);
+ 	// One guest wave per host subgroup: the wave size on AMD, 32 where the driver would otherwise
+ 	// pick the width (Intel), nothing on NVIDIA (GraphicContext::ComputeSubgroupSize).
+-	const auto wave_size = input_info.stage.program->wave_size;
+-	const auto required  = graphics.ComputeSubgroupSize(wave_size, input_info.host_subgroup_size);
++	const auto wave_size =
++	    input_info.stage.program->lane_local ? 32u : input_info.stage.program->wave_size;
++	const auto required = graphics.ComputeSubgroupSize(wave_size, input_info.host_subgroup_size);
+ 	if (required != 0) {
+ 		comp_subgroup_size.requiredSubgroupSize = required;
+ 		comp_shader_stage_info.pNext            = &comp_subgroup_size;
+diff --git a/src/graphics/host_gpu/renderer/pssrUpscale.cpp b/src/graphics/host_gpu/renderer/pssrUpscale.cpp
+index 313493a1..deae915a 100644
+--- a/src/graphics/host_gpu/renderer/pssrUpscale.cpp
++++ b/src/graphics/host_gpu/renderer/pssrUpscale.cpp
+@@ -67,7 +67,7 @@ bool JitterCancellationAllowed() {
+ 	return allowed;
+ }
+ 
+-// Images stay in GENERAL, FidelityFX's unordered access state.
++// Read-only inputs arrive in SHADER_READ_ONLY_OPTIMAL (COMPUTE_READ); output stays in GENERAL (UAV).
+ FfxApiResource Describe(const Resource* resource) {
+ 	if (resource == nullptr || resource->image == VK_NULL_HANDLE) {
+ 		return {};
+@@ -86,7 +86,9 @@ FfxApiResource Describe(const Resource* resource) {
+ 	if (ffxApiIsStencilFormat(resource->format)) {
+ 		description.usage |= FFX_API_RESOURCE_USAGE_STENCILTARGET;
+ 	}
+-	return ffxApiGetResourceVK(resource->image, description, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
++	return ffxApiGetResourceVK(resource->image, description,
++	                           resource->read_write ? FFX_API_RESOURCE_STATE_UNORDERED_ACCESS
++	                                                : FFX_API_RESOURCE_STATE_COMPUTE_READ);
+ }
+ 
+ bool JitteredOffset(const Pssr::Request& request) {
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index c28f7346..0265f20e 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -188,6 +188,7 @@ struct DrawAutoArgs {
+ // longer end the rendering instance, between them. KYTY_DEPTH_LAYOUT_STABLE=0 restores the
+ // per-draw layouts.
+ [[nodiscard]] bool DepthLayoutStableEnabled();
++[[nodiscard]] bool DepthRoStoreNoneEnabled();
+ // Descriptor commit switches (default on; =0 restores the previous behaviour):
+ // KYTY_PUSH_CONSTANT_SHADOW skips push-constant updates identical to the one in effect;
+ // KYTY_DESCRIPTOR_SET_REUSE reuses descriptor sets (layouts beyond maxPushDescriptors) written
+@@ -246,6 +247,9 @@ public:
+ 	// Begins (or continues) the rendering instance for the draw recorded next. Pending batched
+ 	// barriers are recorded outside rendering first, unless they can be sunk (see above).
+ 	void BeginRendering(const RenderState& state) const;
++	// Fast path for a DrawRun continuation whose RenderState is already the active instance's
++	// (avoids SameRendering() comparison). Returns true when the active instance continues.
++	[[nodiscard]] bool ContinueRenderingIfSame(uint64_t expected_serial) const;
+ 	void EndRendering() const;
+ 
+ 	// Recorder-aware recording (KYTY_CP_RECORDER, commandRecorder.h). A CommandSink has
+@@ -262,6 +266,9 @@ public:
+ 	// CommandBuffer method and sink records natively too, until the next safe point, Submit or
+ 	// Begin. Native handles must stay function locals, never live across a safe point.
+ 	[[nodiscard]] CommandSink Sink() const;
++	// Like Sink(), but for pure compute dispatches: does not mark non-compute stages dirty so
++	// consecutive compute dispatches can emit narrow eComputeShader -> eComputeShader barriers.
++	[[nodiscard]] CommandSink DispatchSink() const;
+ 	[[nodiscard]] CommandSink StateSink() const;
+ 	[[nodiscard]] CommandSink EmissionSink() const;
+ 	//  - HelperSink(): Sink() for the cache/tiler/fault/readback helpers that recorded through
+@@ -304,18 +311,31 @@ public:
+ 	// ShaderAccess request: the chain is open while nothing else happens in this command buffer.
+ 	// lds: the dispatch uses emulated LDS (never overlapped).
+ 	void NoteGuestDispatch(bool lds) const;
++	// Deferred post-compute barrier: kept pending until the next command determines whether it
++	// only needs eComputeShader -> eComputeShader (or nothing/execution-only for read-only CS)
++	// or a full post-compute -> graphics/transfer barrier.
++	void RequestComputePostBarrier(bool has_writes) const;
++	// Prepares barrier state before a direct or indirect compute dispatch; handles overlap when
++	// enabled, or narrows compute-to-compute dependencies to eComputeShader -> eComputeShader.
++	[[nodiscard]] bool PrepareComputeDispatch(bool has_writes, bool no_overlap,
++	                                          bool overlap_enabled) const;
+ 	// Ends the open chain (the command processor executed a packet other than a register write or
+ 	// a direct dispatch). Recording any command or flushing the batch ends it too.
+ 	void BreakDispatchOverlap() const noexcept { m_overlap_open = false; }
+ 	// At the next direct dispatch, after its bindings were committed and before its own barrier
+ 	// requests: whether the chain is still open, nothing but the previous dispatch's ShaderAccess
+ 	// request is pending, and neither dispatch uses emulated LDS. Always closes the chain. When it
+-	// returns true and 	ake is set, the pending request was dropped: the caller skips its
++	// returns true and `take` is set, the pending request was dropped: the caller skips its
+ 	// ShaderWriteHazard request and keeps its own ShaderAccess request after the dispatch.
+ 	[[nodiscard]] bool TakeDispatchOverlap(bool lds, bool take) const;
+ 	// Whether anything is pending, and whether queued upload copies are (RequestUploadCopy).
+-	[[nodiscard]] bool HasPendingBarriers() const noexcept { return !m_pending.Empty(); }
++	[[nodiscard]] bool HasPendingBarriers() const noexcept {
++		return !m_pending.Empty() || m_pending_cs;
++	}
+ 	[[nodiscard]] bool HasPendingUploads() const noexcept { return !m_pending.uploads.empty(); }
++	// True when the GDS buffer has already been synchronized for `dst_stages` before the active
++	// rendering pass and nothing other than a sinkable post-draw ShaderWrite barrier is pending.
++	[[nodiscard]] bool IsGdsSyncedInActivePass(vk::PipelineStageFlags2 dst_stages) const noexcept;
+ 	// KYTY_DEPTH_FEEDBACK_KEEP: the draw being recorded left out an access-only barrier of its
+ 	// depth attachment that no access inside the active rendering instance needs. Unless the
+ 	// next BeginRendering() continues that instance, it queues `ordering` with the batch it
+@@ -458,7 +478,8 @@ private:
+ 		// Queued upload copies (RequestUploadCopy), recorded first when the batch is flushed.
+ 		std::vector<PendingUpload>  uploads;
+ 		std::vector<vk::BufferCopy> upload_regions;
+-		uint32_t                              origins = 0; // bit per BarrierOrigin
++		uint32_t                    origins        = 0; // bit per BarrierOrigin
++		vk::PipelineStageFlags2     gds_dst_stages {};
+ 
+ 		[[nodiscard]] bool Empty() const {
+ 			return !has_memory && images.empty() && buffers.empty() && uploads.empty();
+@@ -470,7 +491,8 @@ private:
+ 			buffers.clear();
+ 			uploads.clear();
+ 			upload_regions.clear();
+-			origins = 0;
++			origins        = 0;
++			gds_dst_stages = {};
+ 		}
+ 	};
+ 	// Records the queued upload copies behind one barrier and queues their post-copy barriers.
+@@ -480,7 +502,10 @@ private:
+ 		m_recorded_since_flush = true;
+ 		m_epoch_clean          = false;
+ 		m_overlap_open         = false;
++		m_non_cs_since_barrier = true;
++		m_gds_synced_stages    = {};
+ 	}
++	void MaterializeComputePostBarrier() const;
+ 	[[nodiscard]] bool CanSinkPending() const;
+ 	[[nodiscard]] bool CanSinkDrawWrites() const;
+ 	void               NoteDrawRecorded() const;
+@@ -542,8 +567,14 @@ private:
+ 	// NoteFeedbackKeep() since the last BeginRendering() (at most one depth attachment per draw).
+ 	mutable std::optional<vk::ImageMemoryBarrier2> m_feedback_keep;
+ 	// KYTY_DISPATCH_OVERLAP: NoteGuestDispatch() since anything else happened (TakeDispatchOverlap).
+-	mutable bool m_overlap_open = false;
+-	mutable bool m_overlap_lds  = false;
++	mutable bool                    m_overlap_open         = false;
++	mutable bool                    m_overlap_lds          = false;
++	mutable bool                    m_pending_cs           = false;
++	mutable bool                    m_pending_cs_write     = false;
++	mutable bool                    m_overlapped_cs_write  = false;
++	mutable bool                    m_non_cs_since_barrier = true;
++	// Shader stages for which the GDS buffer has been synced before the active rendering pass.
++	mutable vk::PipelineStageFlags2 m_gds_synced_stages {};
+ 
+ 	// KYTY_CP_RECORDER: the scheduler's recorder and its encoder (null when off), and whether a
+ 	// direct window is open (the CP records natively after a drain; see Sink()).
+@@ -1094,7 +1125,8 @@ public:
+ 	// previous draw's, kept as they are; only the per-draw data is prepared.
+ 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared,
+ 	                     DrawPrep::StagePlan* plan = nullptr, bool keep_images = false);
+-	void                           FindBuffers(PreparedBindings& bindings);
++	void                           FindBuffers(PreparedBindings& bindings,
++	                                           bool defer_read_find = false);
+ 	// Each stage's FindBuffers in order (upstream's form of the call).
+ 	void                           FindBuffers(std::span<PreparedBindings* const> stages);
+ 	void                           RebindBuffers(PreparedBindings& bindings);
+@@ -1131,7 +1163,8 @@ private:
+ 		PssrUpscale::Creation  creation;
+ 		PssrUpscale::Context*  feature = nullptr;
+ 	};
+-	[[nodiscard]] bool UpscalePssr(vk::CommandBuffer command, const Pssr::Request& request,
++	[[nodiscard]] bool UpscalePssr(CommandBuffer& buffer, vk::CommandBuffer command,
++	                               const Pssr::Request& request,
+ 	                               const PssrUpscale::Inputs& inputs);
+ 	void               ReleasePssr();
+ 	std::vector<PssrUpscalerContext> m_upscaler_contexts;
+@@ -1518,6 +1551,10 @@ private:
+ 		// KYTY_DRAW_RUN_IMAGE_EPOCH: the image-state epoch at which the marks were last proven
+ 		// current (0: never); refreshed by a check that passes.
+ 		mutable uint64_t image_epoch = 0;
++		// Cached barrier-safety verdict for DrawRun continuations (independent of per-draw V#s).
++		bool plain_pixel  = false;
++		bool barrier_safe = false;
++		bool indirect     = false;
+ 		// Verify mode: what the normal path must reproduce for a continuation.
+ 		std::vector<TextureBinding>          textures;
+ 		std::vector<vk::Sampler>             samplers;
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index d28de71a..bbcd2606 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -63,6 +63,10 @@ static Live::Switch g_skip_empty_indirect("KYTY_SKIP_EMPTY_INDIRECT", Live::Pars
+ static std::atomic<int64_t> g_overlap_last_print_ns {0};
+ 
+ static void PrintDispatchOverlap(bool enabled) {
++	static uint32_t calls = 0;
++	if ((++calls & 1023u) != 0u) {
++		return;
++	}
+ 	const auto now = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+ 	                                          std::chrono::steady_clock::now().time_since_epoch())
+ 	                                          .count());
+@@ -606,7 +610,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	// The native dispatch size bounds workgroup ids for write-range proofs.
+ 	bindings.dispatch_groups     = {thread_group_x, thread_group_y, thread_group_z};
+ 	bindings.has_dispatch_groups = true;
+-	FindBuffers(bindings);
++	FindBuffers(bindings, !program.info.uses_dma && RebindAfterJoinEnabled());
+ 	CpGaps::Phase(CpGaps::Cat::DispatchBda);
+ 	if (program.info.uses_dma) {
+ 		m_context.PrepareBda();
+@@ -663,13 +667,9 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	// its own hazard request. Emulated LDS (one device buffer) and BDA-write settles never overlap.
+ 	const bool no_overlap      = bindings.shared_memory.buffer != nullptr || program.info.bda_writes;
+ 	const bool overlap_enabled = DispatchOverlapEnabled();
+-	const bool overlap         = buffer.TakeDispatchOverlap(no_overlap, overlap_enabled);
++	const bool overlap =
++	    buffer.PrepareComputeDispatch(has_storage_writes, no_overlap, overlap_enabled);
+ 	CountDispatchOverlap(overlap, overlap_enabled);
+-	if (has_storage_writes && !(overlap && overlap_enabled)) {
+-		// A host fence used to serialize every dispatch. Preserve its read-before-write ordering
+-		// while allowing the queue to execute asynchronously.
+-		ShaderWriteHazardBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
+-	}
+ 	if (Config::GraphicsDebugDumpEnabled()) {
+ 		const auto sampled_images = std::count_if(
+ 		    program.info.images.begin(), program.info.images.end(), [](const auto& image) {
+@@ -748,19 +748,25 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 			for (uint32_t y = 0; y < thread_group_y; ++y) {
+ 				for (uint32_t x = 0; x < thread_group_x; ++x) {
+ 					if ((x | y | z) != 0u) {
+-						ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
++						buffer.RequestMemoryBarrier(vk::PipelineStageFlagBits2::eComputeShader,
++						                            vk::AccessFlagBits2::eShaderWrite,
++						                            vk::PipelineStageFlagBits2::eComputeShader,
++						                            vk::AccessFlagBits2::eShaderRead |
++						                                vk::AccessFlagBits2::eShaderWrite,
++						                            BarrierOrigin::ShaderAccess);
+ 					}
+-					buffer.Sink().dispatchBase(x, y, z, 1, 1, 1);
++					buffer.DispatchSink().dispatchBase(x, y, z, 1, 1, 1);
+ 				}
+ 			}
+ 		}
+ 	} else {
+-		buffer.Sink().dispatch(thread_group_x, thread_group_y, thread_group_z);
++		buffer.DispatchSink().dispatch(thread_group_x, thread_group_y, thread_group_z);
+ 	}
+ 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+ 
+-	// The removed host fence also ordered read-only dispatches before later writers.
+-	ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
++	// Narrow deferred post-compute barrier (eComputeShader -> eComputeShader on CS chains,
++	// execution-only for read-only dispatches, full barrier only before graphics/transfer).
++	buffer.RequestComputePostBarrier(has_storage_writes);
+ 	buffer.NoteGuestDispatch(no_overlap);
+ 	if (program.info.bda_writes) {
+ 		m_context.GetBufferCache().SettleBdaWrites(program.shader_hash);
+@@ -891,9 +897,9 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	PrepareBindings(input_info.stage, bindings);
+ 	// GPU-produced dispatch arguments: workgroup ids stay unbounded for write-range proofs.
+ 	bindings.has_dispatch_groups = false;
+-	FindBuffers(bindings);
+-	CpGaps::Phase(CpGaps::Cat::DispatchBda);
+ 	const auto& program = *input_info.stage.program;
++	FindBuffers(bindings, !program.info.uses_dma && RebindAfterJoinEnabled());
++	CpGaps::Phase(CpGaps::Cat::DispatchBda);
+ 	if (program.info.uses_dma) {
+ 		m_context.PrepareBda();
+ 	}
+@@ -943,9 +949,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+ 		    return image.written && image.resource_class ==
+ 		                                ShaderRecompiler::IR::ImageResourceClass::Storage;
+ 	    });
+-	if (has_storage_writes) {
+-		ShaderWriteHazardBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
+-	}
++	(void)buffer.PrepareComputeDispatch(has_storage_writes, true, false);
+ 	if (BarrierBatchEnabled()) {
+ 		buffer.RequestMemoryBarrier(vk::PipelineStageFlagBits2::eAllGraphics |
+ 		                                vk::PipelineStageFlagBits2::eComputeShader |
+@@ -960,16 +964,16 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+ 		barrier.srcAccessMask =
+ 		    vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite;
+ 		barrier.dstAccessMask = vk::AccessFlagBits::eIndirectCommandRead;
+-		buffer.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
+-		                                    vk::PipelineStageFlagBits::eComputeShader |
+-		                                    vk::PipelineStageFlagBits::eTransfer,
+-		                                vk::PipelineStageFlagBits::eDrawIndirect, {}, 1, &barrier,
+-		                                0, nullptr, 0, nullptr);
++		buffer.HelperSink().pipelineBarrier(vk::PipelineStageFlagBits::eAllGraphics |
++		                                        vk::PipelineStageFlagBits::eComputeShader |
++		                                        vk::PipelineStageFlagBits::eTransfer,
++		                                    vk::PipelineStageFlagBits::eDrawIndirect, {}, 1, &barrier,
++		                                    0, nullptr, 0, nullptr);
+ 	}
+ 	buffer.BindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+-	buffer.Sink().dispatchIndirect(args_buffer->Handle(), args_offset);
++	buffer.DispatchSink().dispatchIndirect(args_buffer->Handle(), args_offset);
+ 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+-	ShaderAccessBarrier(buffer, vk::PipelineStageFlagBits::eComputeShader);
++	buffer.RequestComputePostBarrier(has_storage_writes);
+ 	if (program.info.bda_writes) {
+ 		m_context.GetBufferCache().SettleBdaWrites(program.shader_hash);
+ 	}
+diff --git a/src/graphics/host_gpu/renderer/renderContext.cpp b/src/graphics/host_gpu/renderer/renderContext.cpp
+index 2b9ac9ac..836d533a 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.cpp
++++ b/src/graphics/host_gpu/renderer/renderContext.cpp
+@@ -85,12 +85,14 @@ void RenderMutex::BecomeOwner() {
+ 	m_owner_depth  = 0;
+ 	m_owner_locked = false;
+ 	t_owner        = true;
++	g_asymmetric_gpu_owner = true;
+ 	m_mutex.Unlock();
+ }
+ 
+ void RenderMutex::ResignOwner() {
+ 	EXIT_IF(!t_owner || m_owner_depth != 0);
+ 	m_mutex.Lock();
++	g_asymmetric_gpu_owner = false;
+ 	t_owner        = false;
+ 	m_owner_exists = false;
+ 	m_mutex.Unlock();
+diff --git a/src/graphics/host_gpu/renderer/renderDraw.cpp b/src/graphics/host_gpu/renderer/renderDraw.cpp
+index 2c04c3c4..709adc41 100644
+--- a/src/graphics/host_gpu/renderer/renderDraw.cpp
++++ b/src/graphics/host_gpu/renderer/renderDraw.cpp
+@@ -845,11 +845,15 @@ struct DrawRenderState {
+ 	// Per-draw program preparation. The vertex_info/ps_input_info stage runtimes point into it;
+ 	// it is overwritten by the next preparation, and its vectors keep their capacity.
+ 	PipelineCache::GraphicsStagePreps stage_preps;
++	// Active pixel StagePrep for the current draw: points at prepared.pixel_prep on zero-copy
++	// DrawPrep commits, or at stage_preps.pixel on serial/verify commits.
++	const PipelineCache::StagePrep*   pixel_prep_ptr = &stage_preps.pixel;
+ 	// color_info entries and vertex_info stages the current draw may have written.
+ 	uint32_t color_slots_written   = 0;
+ 	uint32_t vertex_stages_written = 0;
+ 
+ 	void Reset() {
++		pixel_prep_ptr = &stage_preps.pixel;
+ 		// KYTY_RENDER_STATE_FAST reset: a draw reads color_info[0, color_count) and depth_info, and
+ 		// its target resolution assigns every field of those (ResolveRenderColorTarget,
+ 		// ResolveRenderDepthTarget). Debug dumps also log color_info[0] and depth_info of draws
+@@ -1001,17 +1005,19 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
+ 			}
+ 		}
+ 		auto layout = depth_attachment_layout(depth);
+-		if (!sampled_aspects && DepthLayoutStableEnabled()) {
+-			// Nothing in this draw samples the image, so its attachment layout is not observable:
+-			// keep the current one while it allows the draw's writes (no transition, no new
+-			// rendering instance).
++		if (DepthLayoutStableEnabled()) {
++			// Keep the current standard attachment layout whenever it permits both this draw's
++			// writes and any sampled aspects (no transition, no new rendering instance).
+ 			const auto stable = depth_stable_attachment_layout(
+ 			    image.backing.state.layout, image.backing.subresource_states.empty(),
+-			    ImageViewOps::DepthAspectMask(depth.desc.view_info.format), draw_writes);
++			    ImageViewOps::DepthAspectMask(depth.desc.view_info.format), draw_writes,
++			    sampled_aspects);
+ 			if (stable != layout && stable == image.backing.state.layout) {
+ 				Profiler::CountFrameEvent(Profiler::FrameEvent::DepthLayoutTransitionsAvoided);
+ 			}
+-			layout = stable;
++			if (!sampled_aspects || !(sampled_aspects & ~DepthReadableAspects(stable))) {
++				layout = stable;
++			}
+ 		}
+ 		if (sampled_aspects & ~DepthReadableAspects(layout)) {
+ 			layout = m_context.GetGraphics().attachment_feedback_loop_enabled
+@@ -1417,9 +1423,9 @@ static uint64_t VertexBufferDescriptorSize(const ShaderVertexInputBuffer& buffer
+ struct PreparedVertexBuffers {
+ 	static constexpr uint32_t MaxBuffers = ShaderVertexInputInfo::RES_MAX;
+ 
+-	std::array<vk::Buffer, MaxBuffers>     buffers {};
+-	std::array<vk::DeviceSize, MaxBuffers> offsets {};
+-	std::array<vk::DeviceSize, MaxBuffers> sizes {};
++	std::array<vk::Buffer, MaxBuffers>     buffers;
++	std::array<vk::DeviceSize, MaxBuffers> offsets;
++	std::array<vk::DeviceSize, MaxBuffers> sizes;
+ 	uint32_t                               count = 0;
+ };
+ 
+@@ -1568,6 +1574,7 @@ static PreparedVertexBuffers AcquireVertexBuffers(CommandBuffer&
+ 			}
+ 			prepared.buffers[i] = null_buffer;
+ 			prepared.offsets[i] = 0;
++			prepared.sizes[i]   = 0;
+ 			continue;
+ 		}
+ 
+@@ -1658,6 +1665,7 @@ static void AcquireVertexBuffersInto(CommandBuffer&                   buffer,
+ 			}
+ 			prepared.buffers[i] = null_buffer;
+ 			prepared.offsets[i] = 0;
++			prepared.sizes[i]   = 0;
+ 			continue;
+ 		}
+ 
+@@ -1960,9 +1968,28 @@ static void SwapPreparedStage(PipelineCache::StagePrep& state, PipelineCache::St
+ static void ApplyPreparedDraw(DrawPrep::PreparedDraw& prepared, DrawRenderState& state) {
+ 	state.programs = prepared.programs;
+ 	CopyPreparedVertexInfo(state.vertex_info[0], prepared.vertex_info);
++	if (DrawPrep::VerifyMode() == 0) {
++		// Borrow read-only pointers directly from the pinned head DrawPrep slot instead of
++		// swapping 14 std::vectors per draw and dirtying the worker's cache lines.
++		state.vertex_info[0].stage.resources = &prepared.vertex_prep.resources;
++		if (prepared.pixel_active) {
++			state.ps_input_info                 = prepared.pixel_info;
++			state.ps_input_info.stage.resources = &prepared.pixel_prep.resources;
++			state.pixel_prep_ptr                = &prepared.pixel_prep;
++		} else {
++			state.ps_input_info.input_num                    = 0;
++			state.ps_input_info.ps_pixel_kill_enable         = false;
++			state.ps_input_info.ps_depth_export_enable       = false;
++			state.ps_input_info.ps_sample_mask_export_enable = false;
++			state.ps_input_info.stage                        = {};
++			state.pixel_prep_ptr                             = &state.stage_preps.pixel;
++		}
++		return;
++	}
+ 	state.ps_input_info = prepared.pixel_info;
+ 	SwapPreparedStage(state.stage_preps.vertex[0], prepared.vertex_prep);
+ 	state.vertex_info[0].stage.resources = &state.stage_preps.vertex[0].resources;
++	state.pixel_prep_ptr                 = &state.stage_preps.pixel;
+ 	if (prepared.pixel_active) {
+ 		SwapPreparedStage(state.stage_preps.pixel, prepared.pixel_prep);
+ 		state.ps_input_info.stage.resources = &state.stage_preps.pixel.resources;
+@@ -1994,17 +2021,19 @@ static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
+ 	const auto* plan            = executor.PendingBindingPlan();
+ 	const bool  planned_mapping = prepared != nullptr && plan != nullptr && plan->statics_valid;
+ 	std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>
+-	    target_export_mapping {};
++	    local_export_mapping;
++	const std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>*
++	    export_mapping = nullptr;
+ 	if (planned_mapping && DrawPrep::BindingsVerifyMode() == 0) {
+-		std::copy(prepared->target_export_mapping.begin(), prepared->target_export_mapping.end(),
+-		          target_export_mapping.begin());
++		export_mapping = &prepared->target_export_mapping;
+ 	} else {
++		local_export_mapping     = {};
+ 		const auto output_filter = DrawColorOutputFilter(ctx);
+ 		for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+ 			const auto& rt = ctx.GetRenderTarget(slot);
+ 			if (render_target_bound(rt) && render_target_mask_slot(ctx.GetRenderTargetMask(), slot) != 0 &&
+ 			    (output_filter & (1u << slot)) != 0) {
+-				target_export_mapping[slot] =
++				local_export_mapping[slot] =
+ 				    TextureGetRenderTargetFormat(rt.info.format, rt.info.channel_type,
+ 				                                 rt.info.channel_order)
+ 				        .export_mapping;
+@@ -2013,13 +2042,15 @@ static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
+ 		if (planned_mapping) {
+ 			DrawPrep::CountBindingVerifyCheck();
+ 			for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+-				if (target_export_mapping[slot].packed != prepared->target_export_mapping[slot].packed) {
++				if (local_export_mapping[slot].packed != prepared->target_export_mapping[slot].packed) {
+ 					DrawPrep::ReportBindingMismatch("target export mapping", slot);
+ 					break;
+ 				}
+ 			}
+ 		}
++		export_mapping = &local_export_mapping;
+ 	}
++	const auto& target_export_mapping = *export_mapping;
+ 	auto& pipeline_cache = buffer.GetContext().GetPipelineCache();
+ 	if (draw.IsIndexed()) {
+ 		LogDrawPhase(draw.Name(), "GetGraphicsPrograms");
+@@ -2053,6 +2084,7 @@ static void RefreshShaders(CommandBuffer& buffer, const DrawCallInfo& draw,
+ 	if (reset_fast) {
+ 		state.ps_input_info = {};
+ 	}
++	state.pixel_prep_ptr = &state.stage_preps.pixel;
+ 	state.programs = pipeline_cache.GetGraphicsPrograms(
+ 	    vertex_shader_info, pixel_shader_info, shader_regs, ctx, buffer.GetUserConfig(),
+ 	    target_export_mapping, state.ps_active, state.vertex_info, state.ps_input_info,
+@@ -2633,7 +2665,11 @@ bool RenderExecutor::DrawRunImagesUnchanged(bool compare_serials, bool attachmen
+ }
+ 
+ void RenderExecutor::DrawRunMarkBindings() {
+-	auto& images = m_context.GetTextureCache().m_slot_images;
++	auto&      images = m_context.GetTextureCache().m_slot_images;
++	const bool batch  = Common::RendererBatchEnabled();
++	if (m_bound_images.capacity() < m_bound_images.size() + m_run.images.size()) {
++		m_bound_images.reserve(m_bound_images.size() + m_run.images.size());
++	}
+ 	for (const auto& mark: m_run.images) {
+ 		auto* image = images.try_get(mark.id);
+ 		if (image == nullptr) {
+@@ -2647,15 +2683,13 @@ void RenderExecutor::DrawRunMarkBindings() {
+ 			if (image->binding.is_bound) {
+ 				image->binding.force_general |= image->binding.shader_write;
+ 			}
+-			if (!Common::RendererBatchEnabled() ||
+-			    (!image->binding.is_bound && !image->binding.is_target)) {
++			if (!batch || (!image->binding.is_bound && !image->binding.is_target)) {
+ 				m_bound_images.push_back(mark.id);
+ 			}
+ 			image->binding.is_bound = true;
+ 		} else {
+ 			// BindRenderTarget.
+-			if (!Common::RendererBatchEnabled() ||
+-			    (!image->binding.is_bound && !image->binding.is_target)) {
++			if (!batch || (!image->binding.is_bound && !image->binding.is_target)) {
+ 				m_bound_images.push_back(mark.id);
+ 			}
+ 			image->binding.is_target = true;
+@@ -3200,13 +3234,13 @@ void RenderExecutor::DrawRunRecordDraw(const CommandBuffer& buffer, const DrawRe
+ 		if (state.depth_info.image_id && DepthFeedbackKeepEnabled() && !DepthFeedbackLazyEnabled() &&
+ 		    !state.depth_info.AttachmentWriteAspects()) {
+ 			const auto* depth = m_context.GetTextureCache().m_slot_images.try_get(state.depth_info.image_id);
+-			const auto attachment_access = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+-			                               vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+ 			// NoteDepthFeedback just established an unwritten-instance proof. The next acquisition
+ 			// can now adopt attachment_access | ShaderRead even for an unsampled attachment
+ 			// (AcquireRenderTargets). It must run normally to publish that union and its deferred
+ 			// ordering; this first draw cannot seed either a continuation or acquisition reuse.
+-			if (depth != nullptr && depth->backing.state.access_mask == attachment_access &&
++			if (depth != nullptr &&
++			    depth->backing.state.access_mask == depth->binding.attachment_access &&
++			    !(depth->backing.state.access_mask & vk::AccessFlagBits2::eShaderRead) &&
+ 			    depth->feedback_instance == run.rendering_serial &&
+ 			    depth->feedback_serial == depth->ContentSerial()) {
+ 				DrawRun::GetTotals().depth_promotions_excluded.fetch_add(1, std::memory_order_relaxed);
+@@ -4129,7 +4163,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		// into fresh bindings: the first acquisition above filled them (AcquireVertexBuffersInto
+ 		// requires value-initialised bindings and stopped the emulator for a draw with vertex
+ 		// buffers).
+-		vertex_bindings = PreparedVertexBuffers {};
++		vertex_bindings.count = 0;
+ 		if (CpCommit::Enabled(CpCommit::Part::Draws)) {
+ 			AcquireVertexBuffersInto(buffer, state.vertex_info[0], nullptr, vertex_bindings);
+ 		} else {
+@@ -4157,7 +4191,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 				}
+ 			}
+ 			if (!mesh_active) {
+-				vertex_bindings = PreparedVertexBuffers {};
++				vertex_bindings.count = 0;
+ 				if (CpCommit::Enabled(CpCommit::Part::Draws)) {
+ 					AcquireVertexBuffersInto(buffer, state.vertex_info[0], nullptr, vertex_bindings);
+ 				} else {
+@@ -4188,13 +4222,25 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	// (KYTY_PIPELINE_SKIP below) no run record may be continued across it.
+ 	m_hud_ui   = -1;
+ 	m_hud_kept = false;
+-	if (Dlss::Requested() || FrameGen::Requested() || Fsr::Requested() || Xess::Requested() ||
+-	    Fsr4::Requested()) [[unlikely]] {
+-		NoteDlssTargets(std::span<const RenderColorInfo> {state.color_info, state.color_count},
+-		                state.depth_info.image_id);
++	static const bool dlss_req       = Dlss::Requested();
++	static const bool fg_req         = FrameGen::Requested();
++	static const bool fsr_req        = Fsr::Requested();
++	static const bool xess_req       = Xess::Requested();
++	static const bool fsr4_req       = Fsr4::Requested();
++	static const bool any_upscaler   = dlss_req || fg_req || fsr_req || xess_req || fsr4_req;
++	static const uint64_t fsr4_hash  = fsr4_req ? Fsr4::PassHash() : 0u;
++	static const bool fsr4_pass_log  = fsr4_req && Fsr4::PassLogEnabled();
++	if (any_upscaler) {
++		const bool targets_same = (m_run_active && !m_run_recall) || m_run_targets_kept;
++		if (!targets_same && state.depth_info.image_id) {
++			NoteDlssTargets(std::span<const RenderColorInfo> {state.color_info, state.color_count},
++			                state.depth_info.image_id);
++		}
+ 		// ASTROHYBRID_FSRFG (fsr.h): the display buffers' cache images, for the HUD-less copy.
+ 		if (state.color_count != 0 && Fsr::FrameGenActive()) {
+-			NoteHudlessTarget(state.color_info[0]);
++			if (!targets_same) {
++				NoteHudlessTarget(state.color_info[0]);
++			}
+ 			// The game's final composite is repeated without its UI layer after it is recorded.
+ 			if (state.color_count == 1 && !state.depth_info.image_id && state.ps_active &&
+ 			    bindings.pixel.has_value() && bindings.pixel->runtime != nullptr) {
+@@ -4202,24 +4248,30 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 				                                 state.color_info[0].desc.info.data.address);
+ 			}
+ 		}
+-		if (FrameGen::Active() && state.ps_active && bindings.pixel.has_value()) {
++		if (fg_req && FrameGen::Active() && state.ps_active && bindings.pixel.has_value()) {
+ 			NoteFrameGenCamera(*bindings.pixel);
+ 			TagFrameGen(buffer, *bindings.pixel);
+ 		}
+ 		if (state.ps_active && bindings.pixel.has_value() && state.color_count != 0 &&
+-		    ((Fsr4::Requested() && TryFsr4Upscale(buffer, *bindings.pixel, state.color_info[0].image_id)) ||
+-		     (Dlss::Requested() && TryDlssUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)) ||
+-		     (!Dlss::Requested() && Fsr::Requested() &&
+-		      TryFsrUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)) ||
+-		     (!Dlss::Requested() && !Fsr::Requested() && Xess::Requested() &&
+-		      TryXessUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)))) {
+-			m_run.valid        = false;
+-			m_run_active       = false;
+-			m_run_targets_kept = false;
+-			for (auto& record: m_run_kept) {
+-				record.valid = false;
++		    bindings.pixel->runtime != nullptr) {
++			const uint64_t ps_hash = bindings.pixel->runtime->program->shader_hash;
++			const bool replaced =
++			    (fsr4_req && (ps_hash == fsr4_hash || fsr4_pass_log) &&
++			     TryFsr4Upscale(buffer, *bindings.pixel, state.color_info[0].image_id)) ||
++			    (dlss_req && TryDlssUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)) ||
++			    (!dlss_req && fsr_req &&
++			     TryFsrUpscale(buffer, *bindings.pixel, state.color_info[0].image_id)) ||
++			    (!dlss_req && !fsr_req && xess_req &&
++			     TryXessUpscale(buffer, *bindings.pixel, state.color_info[0].image_id));
++			if (replaced) {
++				m_run.valid        = false;
++				m_run_active       = false;
++				m_run_targets_kept = false;
++				for (auto& record: m_run_kept) {
++					record.valid = false;
++				}
++				return;
+ 			}
+-			return;
+ 		}
+ 	}
+ 
+@@ -4232,7 +4284,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	if (state.ps_active && bindings.pixel.has_value()) {
+ 		const auto plain_mode = LodStatsCounter::PlainVariant();
+ 		const auto plain      = plain_mode != LodStatsCounter::Plain::Off
+-		                            ? PipelineCache::PlainPixelProgram(state.stage_preps.pixel)
++		                            ? PipelineCache::PlainPixelProgram(*state.pixel_prep_ptr)
+ 		                            : ShaderProgram {};
+ 		if (plain) {
+ 			if (bindings.pixel->mip_stats_active) {
+@@ -4255,10 +4307,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	// built for and no pipeline was replaced since (DrawPrep::PlannedPipeline).
+ 	auto&       pipeline_cache = m_context.GetPipelineCache();
+ 	const auto  colors_span    = std::span<const RenderColorInfo> {state.color_info, state.color_count};
+-	if (pipeline_cache.PipelineSkipEnabled() && SkipRecurrentTargetsOnly()) {
++	const auto* ps_input       = state.ps_active ? &state.ps_input_info : nullptr;
++	if (!((m_run_active && !m_run_recall) || m_run_targets_kept) &&
++	    pipeline_cache.PipelineSkipEnabled() && SkipRecurrentTargetsOnly()) {
+ 		NoteSkipTargets(m_context, state);
+ 	}
+-	const auto* ps_input       = state.ps_active ? &state.ps_input_info : nullptr;
+ 	const auto* planned_pipeline =
+ 	    plan_stages && plan->pipeline != nullptr
+ 	        ? DrawPrep::PlannedPipeline(pipeline_cache, *plan, colors_span, state.depth_info,
+@@ -4268,8 +4321,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	if (planned_pipeline != nullptr && !plan_verify) {
+ 		pipeline_cache.NotePlannedPipeline(state.depth_info, ps_input);
+ 	} else {
+-		const bool skippable = planned_pipeline == nullptr && pipeline_cache.PipelineSkipEnabled() &&
+-		                       DrawOnlyChangesPicture(m_context, state, vertex_stages, mesh_active);
++		const bool skippable =
++		    planned_pipeline == nullptr && pipeline_cache.PipelineSkipEnabled() &&
++		    DrawOnlyChangesPicture(m_context, state, vertex_stages, mesh_active);
+ 		pipeline_object = pipeline_cache.TryGetGraphicsPipeline(
+ 		    colors_span, state.depth_info, vertex_stages, buffer, ps_input, topology,
+ 		    primitive_restart_enable, *programs, skippable);
+@@ -4307,7 +4361,8 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	vk::ImageAspectFlags feedback_aspects;
+ 	// KYTY_DRAW_PREP_BINDINGS statics: the plan's program flags and scissor union.
+ 	const bool plan_statics = plan_stages && plan->statics_valid;
+-	RenderState rendering;
++	std::optional<RenderState> local_rendering;
++	const RenderState*         rendering_ptr = nullptr;
+ 	// KYTY_DRAW_RUN=verify: the continuation's skipped acquisition and transitions must be no-ops.
+ 	const bool run_verify_images   = m_run_verify && DrawRunImagesUnchanged(false);
+ 	const auto run_transitions     = m_run_verify ? Image::RecordedTransitions() : uint64_t {0};
+@@ -4336,7 +4391,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 		// KYTY_DRAW_RUN continuation: the attachments were acquired, claimed and transitioned by the
+ 		// previous draw of the run, for the same targets, scissors and textures (no feedback), and
+ 		// are still in that state (DrawRunImagesUnchanged).
+-		rendering              = m_run.rendering;
++		rendering_ptr          = &m_run.rendering;
+ 		m_depth_feedback.valid = false;
+ 	} else {
+ 		// KYTY_DRAW_RUN_ACQUIRE: the same targets and scissor union right after the recorded draw, in
+@@ -4352,18 +4407,21 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 			OwnedCounters::Add(DrawRun::GetTotals().acquire_reused, 1);
+ 		}
+ 		if (acquire_reuse && DrawRun::GetMode() == DrawRun::Mode::On) {
+-			rendering              = m_run.rendering;
++			// Copy because DrawRunRecordDraw -> DrawRunKeep() may swap m_run when !m_run_active.
++			local_rendering.emplace(m_run.rendering);
++			rendering_ptr          = &*local_rendering;
+ 			m_depth_feedback.valid = false;
+ 		} else {
+ 			const auto acquire_transitions =
+ 			    acquire_reuse ? Image::RecordedTransitions() : uint64_t {0};
+-			rendering = AcquireRenderTargets(buffer, state.color_info, state.color_count,
+-			                                 state.depth_info, feedback_aspects, stages,
+-			                                 bounded ? &written : nullptr);
++			local_rendering.emplace(AcquireRenderTargets(buffer, state.color_info, state.color_count,
++			                                             state.depth_info, feedback_aspects, stages,
++			                                             bounded ? &written : nullptr));
++			rendering_ptr = &*local_rendering;
+ 			if (acquire_reuse) {
+ 				// Verify mode: the acquisition a reuse skips must have been a repeat.
+ 				DrawRun::CountVerifyCheck();
+-				if (!(rendering == m_run.rendering) || feedback_aspects) {
++				if (!(*rendering_ptr == m_run.rendering) || feedback_aspects) {
+ 					DrawRun::ReportMismatch("reused acquisition's rendering state");
+ 				}
+ 				if (Image::RecordedTransitions() != acquire_transitions) {
+@@ -4382,6 +4440,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 			}
+ 		}
+ 	}
++	const auto& rendering = *rendering_ptr;
+ 	CommitStats::StepMark(CommitStats::Step::Acquire);
+ 	CommitStats::Mark(CommitStats::Phase::AcquireTargets);
+ 
+@@ -4393,10 +4452,15 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	const bool* programs_safe = plan_statics && plan->plain_pixel == plain_pixel
+ 	                                ? &plan->programs_barrier_safe
+ 	                                : nullptr;
++	const bool run_barrier_hit =
++	    m_run_active && !m_run_pipeswap && !m_run_verify && !plan_verify &&
++	    plain_pixel == m_run.plain_pixel && (indirect != nullptr) == m_run.indirect;
+ 	const bool barrier_safe =
+-	    DrawIsBarrierSafe(stages, state.color_info, state.color_count, state.depth_info,
+-	                      feedback_aspects, indirect != nullptr, plain_pixel,
+-	                      plan_verify ? nullptr : programs_safe);
++	    run_barrier_hit
++	        ? m_run.barrier_safe
++	        : DrawIsBarrierSafe(stages, state.color_info, state.color_count, state.depth_info,
++	                            feedback_aspects, indirect != nullptr, plain_pixel,
++	                            plan_verify ? nullptr : programs_safe);
+ 	if (plan_verify && programs_safe != nullptr) {
+ 		DrawPrep::CountBindingVerifyCheck();
+ 		if (DrawIsBarrierSafe(stages, state.color_info, state.color_count, state.depth_info,
+@@ -4529,7 +4593,10 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 	}
+ 	{
+ 		const CommitStats::SubScope begin_scope(CommitStats::Sub::Begin);
+-		m_context.GetCommandScheduler().BeginRendering(rendering);
++		if (!(m_run_active && !m_run_recall &&
++		      buffer.ContinueRenderingIfSame(m_run.rendering_serial))) {
++			m_context.GetCommandScheduler().BeginRendering(rendering);
++		}
+ 	}
+ 	if (m_depth_feedback.valid) {
+ 		NoteDepthFeedback(buffer);
+@@ -4863,6 +4930,11 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
+ 			                  bounded ? &written : nullptr, pipeline);
+ 			// A continuation keeps its record's programs (DrawRunCandidate), so the flag holds.
+ 			m_run.writes = program_writes;
++			if (m_run.valid && (!continued || m_run_pipeswap || !run_barrier_hit)) {
++				m_run.plain_pixel  = plain_pixel;
++				m_run.barrier_safe = barrier_safe;
++				m_run.indirect     = indirect != nullptr;
++			}
+ 			if (!continued) {
+ 				m_run.record_writes_ok = writes_ok;
+ 			}
+diff --git a/src/graphics/host_gpu/renderer/renderPssr.cpp b/src/graphics/host_gpu/renderer/renderPssr.cpp
+index 828541e2..3e77a673 100644
+--- a/src/graphics/host_gpu/renderer/renderPssr.cpp
++++ b/src/graphics/host_gpu/renderer/renderPssr.cpp
+@@ -39,13 +39,27 @@ struct PssrParameters {
+ 	uint32_t output_channels[4];
+ };
+ 
+-// Upscalers read and write with stages and accesses of their own.
+-void MemoryBarrier(vk::CommandBuffer command) {
++// Narrow post-upscaler barrier: FidelityFX runs compute passes writing only the output image.
++void PostUpscaleBarrier(CommandBuffer& buffer, vk::CommandBuffer command) {
++	constexpr auto src_stage  = vk::PipelineStageFlagBits2::eComputeShader;
++	constexpr auto src_access = vk::AccessFlagBits2::eShaderWrite;
++	constexpr auto dst_stage  = vk::PipelineStageFlagBits2::eAllGraphics |
++	                            vk::PipelineStageFlagBits2::eComputeShader |
++	                            vk::PipelineStageFlagBits2::eTransfer;
++	constexpr auto dst_access = vk::AccessFlagBits2::eShaderRead |
++	                            vk::AccessFlagBits2::eShaderWrite |
++	                            vk::AccessFlagBits2::eTransferRead |
++	                            vk::AccessFlagBits2::eTransferWrite;
++	if (BarrierBatchEnabled()) {
++		buffer.RequestMemoryBarrier(src_stage, src_access, dst_stage, dst_access,
++		                            BarrierOrigin::ShaderAccess);
++		return;
++	}
+ 	vk::MemoryBarrier2 barrier {};
+-	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+-	barrier.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite;
+-	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+-	barrier.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
++	barrier.srcStageMask  = src_stage;
++	barrier.srcAccessMask = src_access;
++	barrier.dstStageMask  = dst_stage;
++	barrier.dstAccessMask = dst_access;
+ 	vk::DependencyInfo dependency {};
+ 	dependency.memoryBarrierCount = 1;
+ 	dependency.pMemoryBarriers    = &barrier;
+@@ -197,7 +211,8 @@ void RenderExecutor::ReleasePssr() {
+ 	m_pssr_descriptor_layout = nullptr;
+ }
+ 
+-bool RenderExecutor::UpscalePssr(vk::CommandBuffer command, const Pssr::Request& request,
++bool RenderExecutor::UpscalePssr(CommandBuffer& buffer, vk::CommandBuffer command,
++                                 const Pssr::Request& request,
+                                  const PssrUpscale::Inputs& inputs) {
+ 	const auto release = [&](PssrUpscale::Context*& feature) {
+ 		if (feature != nullptr) {
+@@ -226,17 +241,16 @@ bool RenderExecutor::UpscalePssr(vk::CommandBuffer command, const Pssr::Request&
+ 	if (context->feature == nullptr) {
+ 		return false;
+ 	}
+-	MemoryBarrier(command);
+ 	if (!PssrUpscale::Dispatch(context->feature, static_cast<VkCommandBuffer>(command), request, inputs, reset)) {
+ 		release(context->feature);
+ 		return false;
+ 	}
+-	MemoryBarrier(command);
++	PostUpscaleBarrier(buffer, command);
+ 	return true;
+ }
+ 
+ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request) {
+-	m_context.GetCommandScheduler().PopPendingOperations();
++	m_context.GetCommandScheduler().PopReadyOperations();
+ 	RenderLockGuard lock(m_context.GetMutex());
+ 	ShaderTextureResource input_descriptor {}, output_descriptor {};
+ 	std::copy_n(request.input, 8, input_descriptor.fields);
+@@ -353,28 +367,83 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
+ 	         source_view.base_layer == destination_view.base_layer));
+ 
+ 	buffer.EndRendering();
+-	const auto command = buffer.Handle();
+-	const auto range   = [](const ImageViewInfo& view) {
++	const auto range = [](const ImageViewInfo& view) {
+ 		return ImageSubresourceRange {view.base_level, 1, view.base_layer, 1};
+ 	};
+ 
++	const auto raw = [&](const TextureBinding& binding, uint32_t channels) {
++		const auto&      image  = cache.GetImage(binding.image_id);
++		const auto&      view   = binding.desc.view_info;
++		const auto       extent = MipExtent(binding.desc.info, view.base_level);
++		const std::array swizzles {view.mapping.r, view.mapping.g, view.mapping.b};
++		for (uint32_t i = 0; i < channels; ++i) {
++			if (swizzles[i] != vk::ComponentSwizzle::eIdentity &&
++			    swizzles[i] != static_cast<vk::ComponentSwizzle>(VK_COMPONENT_SWIZZLE_R + i)) {
++				return false;
++			}
++		}
++		return view.base_level == 0 && view.base_layer == 0 && image.backing.layers == 1 &&
++		       image.backing.mip_levels == 1 && image.backing.samples == 1 &&
++		       image.backing.extent.width == extent.width && image.backing.extent.height == extent.height;
++	};
++	const auto resource = [&](const TextureBinding& binding, bool write) {
++		const auto& image  = cache.GetImage(binding.image_id);
++		const auto& view   = binding.desc.view_info;
++		const auto  extent = MipExtent(binding.desc.info, view.base_level);
++		// Upscalers take a depth image in its backing format and depth aspect.
++		const bool  depth  = image.info.IsDepth();
++		const auto  aspect = depth ? vk::ImageAspectFlags(vk::ImageAspectFlagBits::eDepth) : view.aspect;
++		PssrUpscale::Resource out {};
++		out.view       = static_cast<VkImageView>(binding.image_view);
++		out.image      = static_cast<VkImage>(image.backing.image);
++		out.range      = {static_cast<VkImageAspectFlags>(aspect), view.base_level, 1, view.base_layer, 1};
++		out.format     = static_cast<VkFormat>(depth ? image.backing.format : view.format);
++		out.width      = extent.width;
++		out.height     = extent.height;
++		out.read_write = write;
++		return out;
++	};
++
++	PssrUpscale::Resource exposure_res {};
++	PssrUpscale::Inputs   upscale_inputs {};
++	bool                  use_upscaler = false;
++	if (upscaler && upscale_bindings[0] && upscale_bindings[1]) {
++		exposure_res   = upscale_bindings[2] ? resource(*upscale_bindings[2], false) : PssrUpscale::Resource {};
++		upscale_inputs = {resource(input, false), resource(*upscale_bindings[0], false),
++		                  resource(*upscale_bindings[1], false), upscale_bindings[2] ? &exposure_res : nullptr,
++		                  resource(output, true)};
++		use_upscaler   = PssrUpscale::Reads(request, upscale_inputs) && raw(input, 3) &&
++		                 raw(*upscale_bindings[0], 1) && raw(*upscale_bindings[1], 2) &&
++		                 (!upscale_bindings[2] || raw(*upscale_bindings[2], 1)) && raw(output, 3);
++		static uint32_t unreadable_logged = 0;
++		if (!use_upscaler && unreadable_logged++ < 4) {
++			std::printf("PSSR: the inputs do not fit FidelityFX (formats, swizzles or sub-images); scaling linearly\n");
++			std::fflush(stdout);
++		}
++	}
++
++	const vk::ImageLayout input_layout =
++	    use_upscaler ? vk::ImageLayout::eShaderReadOnlyOptimal : vk::ImageLayout::eGeneral;
++	const auto state_cmd = buffer.StateHandle();
++
+ 	// ASTROHYBRID_PSSR_PROBE: the motion vectors' center block, read one probe period later.
+ 	if (ProbeEnabled() && upscale_bindings[1]) {
+ 		auto& probe = GetProbe();
+ 		if ((probe.requests++ % 120) == 60) {
++			const auto probe_cmd = buffer.Handle();
+ 			ProbeReport(probe);
+ 			auto&       motion = cache.GetImage(upscale_bindings[1]->image_id);
+ 			const auto& view   = upscale_bindings[1]->desc.view_info;
+ 			const auto  extent = MipExtent(upscale_bindings[1]->desc.info, view.base_level);
+ 			if (extent.width >= Probe::SIDE && extent.height >= Probe::SIDE &&
+ 			    ProbeAllocate(m_context.GetGraphics(), probe)) {
+-				motion.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eTransferRead, range(view), command);
++				motion.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eTransferRead, range(view), probe_cmd);
+ 				vk::BufferImageCopy region {};
+ 				region.imageSubresource = {vk::ImageAspectFlagBits::eColor, view.base_level, view.base_layer, 1};
+ 				region.imageOffset      = vk::Offset3D {static_cast<int32_t>(request.width / 2 - Probe::SIDE / 2),
+ 				                                        static_cast<int32_t>(request.height / 2 - Probe::SIDE / 2), 0};
+ 				region.imageExtent      = vk::Extent3D {Probe::SIDE, Probe::SIDE, 1};
+-				command.copyImageToBuffer(motion.backing.image, vk::ImageLayout::eGeneral, probe.buffer, 1, &region);
++				probe_cmd.copyImageToBuffer(motion.backing.image, vk::ImageLayout::eGeneral, probe.buffer, 1, &region);
+ 				probe.format    = motion.backing.format;
+ 				probe.scale[0]  = request.motion_scale[0];
+ 				probe.scale[1]  = request.motion_scale[1];
+@@ -387,9 +456,22 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
+ 		}
+ 	}
+ 
+-	source.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, range(source_view), command);
++	// Queue all PSSR input/output transitions into the BarrierBatcher so buffer.Handle() flushes
++	// them as one combined vkCmdPipelineBarrier2.
++	source.Transit(input_layout, vk::AccessFlagBits2::eShaderRead, range(source_view), state_cmd, true);
+ 	destination.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite, range(destination_view),
+-	                    command);
++	                    state_cmd, true);
++	if (use_upscaler || FrameGen::Active()) {
++		for (const auto& binding: upscale_bindings) {
++			if (binding) {
++				cache.GetImage(binding->image_id)
++				    .Transit(input_layout, vk::AccessFlagBits2::eShaderRead, range(binding->desc.view_info),
++				             state_cmd, true);
++			}
++		}
++	}
++	const auto command = buffer.Handle();
++
+ 	// ASTROHYBRID_FSRFG (fsr.h): in Pro mode PSSR replaces the game's temporal pass, where frame
+ 	// generation otherwise takes its inputs (dlss.cpp's TagFrameGen), so this frame is tagged here
+ 	// with PSSR's depth and motion vectors (motion_scale -size and jitter in render pixels, the
+@@ -397,13 +479,11 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
+ 	if (FrameGen::Active() && upscale_bindings[0] && upscale_bindings[1] && request.width != 0 && request.height != 0) {
+ 		const auto input_of = [&](const TextureBinding& binding) {
+ 			auto& image = cache.GetImage(binding.image_id);
+-			image.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, range(binding.desc.view_info),
+-			              command);
+ 			FrameGen::ImageInput in;
+ 			in.image  = static_cast<VkImage>(image.backing.image);
+ 			in.view   = static_cast<VkImageView>(binding.image_view);
+ 			in.format = static_cast<VkFormat>(image.backing.format);
+-			in.layout = VK_IMAGE_LAYOUT_GENERAL;
++			in.layout = static_cast<VkImageLayout>(input_layout);
+ 			in.width  = image.info.extent.width;
+ 			in.height = image.info.extent.height;
+ 			in.usage  = static_cast<uint32_t>(static_cast<VkImageUsageFlags>(image.backing.usage));
+@@ -415,64 +495,14 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
+ 		(void)FrameGen::TagFrame(static_cast<VkCommandBuffer>(command), input_of(*upscale_bindings[0]),
+ 		                         input_of(*upscale_bindings[1]), jitter_uv, request.width, request.height);
+ 	}
+-	if (upscaler && upscale_bindings[0] && upscale_bindings[1]) {
+-		// Whether a binding is a whole one-level, one-layer image, unswizzled in its channels.
+-		const auto raw = [&](const TextureBinding& binding, uint32_t channels) {
+-			const auto&      image  = cache.GetImage(binding.image_id);
+-			const auto&      view   = binding.desc.view_info;
+-			const auto       extent = MipExtent(binding.desc.info, view.base_level);
+-			const std::array swizzles {view.mapping.r, view.mapping.g, view.mapping.b};
+-			for (uint32_t i = 0; i < channels; ++i) {
+-				if (swizzles[i] != vk::ComponentSwizzle::eIdentity &&
+-				    swizzles[i] != static_cast<vk::ComponentSwizzle>(VK_COMPONENT_SWIZZLE_R + i)) {
+-					return false;
+-				}
+-			}
+-			return view.base_level == 0 && view.base_layer == 0 && image.backing.layers == 1 &&
+-			       image.backing.mip_levels == 1 && image.backing.samples == 1 &&
+-			       image.backing.extent.width == extent.width && image.backing.extent.height == extent.height;
+-		};
+-		const auto resource = [&](const TextureBinding& binding, bool write) {
+-			const auto& image  = cache.GetImage(binding.image_id);
+-			const auto& view   = binding.desc.view_info;
+-			const auto  extent = MipExtent(binding.desc.info, view.base_level);
+-			// Upscalers take a depth image in its backing format and depth aspect.
+-			const bool  depth  = image.info.IsDepth();
+-			const auto  aspect = depth ? vk::ImageAspectFlags(vk::ImageAspectFlagBits::eDepth) : view.aspect;
+-			PssrUpscale::Resource out {};
+-			out.view       = static_cast<VkImageView>(binding.image_view);
+-			out.image      = static_cast<VkImage>(image.backing.image);
+-			out.range      = {static_cast<VkImageAspectFlags>(aspect), view.base_level, 1, view.base_layer, 1};
+-			out.format     = static_cast<VkFormat>(depth ? image.backing.format : view.format);
+-			out.width      = extent.width;
+-			out.height     = extent.height;
+-			out.read_write = write;
+-			return out;
+-		};
+-		for (const auto& binding: upscale_bindings) {
+-			if (binding) {
+-				cache.GetImage(binding->image_id)
+-				    .Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, range(binding->desc.view_info),
+-				             command);
+-			}
+-		}
+-		auto exposure = upscale_bindings[2] ? resource(*upscale_bindings[2], false) : PssrUpscale::Resource {};
+-		PssrUpscale::Inputs inputs {resource(input, false), resource(*upscale_bindings[0], false),
+-		                            resource(*upscale_bindings[1], false), upscale_bindings[2] ? &exposure : nullptr,
+-		                            resource(output, true)};
+-		const bool readable = PssrUpscale::Reads(request, inputs) && raw(input, 3) && raw(*upscale_bindings[0], 1) &&
+-		                      raw(*upscale_bindings[1], 2) && (!upscale_bindings[2] || raw(*upscale_bindings[2], 1)) &&
+-		                      raw(output, 3);
+-		static uint32_t unreadable_logged = 0;
+-		if (!readable && unreadable_logged++ < 4) {
+-			std::printf("PSSR: the inputs do not fit FidelityFX (formats, swizzles or sub-images); scaling linearly\n");
+-			std::fflush(stdout);
+-		}
+-		if (readable && UpscalePssr(command, request, inputs)) {
++	if (use_upscaler) {
++		if (UpscalePssr(buffer, command, request, upscale_inputs)) {
+ 			buffer.ForgetBoundState();
+ 			ResetBindings();
+ 			return;
+ 		}
++		// Fallback to bilinear linear shader expects source in GENERAL.
++		source.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, range(source_view), command);
+ 	}
+ 	auto& graphics = m_context.GetGraphics();
+ 	if (m_pssr_pipeline == nullptr) {
+diff --git a/src/graphics/presentation/window/vulkanWindow.cpp b/src/graphics/presentation/window/vulkanWindow.cpp
+index 1b14bc98..671c7274 100644
+--- a/src/graphics/presentation/window/vulkanWindow.cpp
++++ b/src/graphics/presentation/window/vulkanWindow.cpp
+@@ -1319,15 +1319,28 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
+ 		    subgroup_size_control.minSubgroupSize <= 32u && subgroup_size_control.maxSubgroupSize >= 32u;
+ 		ShaderRecompiler::SetHostComputeSubgroups32(!graphics.compute_subgroup_size_control_enabled &&
+ 		                                            (fixed_32 || required_32));
++		// On dual-width AMD GPUs (min 32, max 64, requiredSubgroupSizeStages covers Compute/Fragment/Mesh),
++		// proven lane-local wave64 shaders can require wave32 to unlock VOPD dual-issue and double
++		// VGPR occupancy without changing semantics.
++		const bool wave32_control =
++		    graphics.compute_subgroup_size_control_enabled &&
++		    subgroup_size_control.minSubgroupSize <= 32u &&
++		    subgroup_size_control.maxSubgroupSize >= 64u &&
++		    required_32;
++		ShaderRecompiler::SetHostWave32Control(wave32_control);
+ 	}
+ 	{
+ 		// KYTY_WAVE32_CLUSTERS: the stages whose wave32 programs can share a host subgroup with a
+ 		// second guest wave (a default size above 32 the pipeline cannot narrow; vertex-like stages
+-		// never require a size).
++		// never require a size, unless RADV_PERFTEST=gewave32 makes varying-subgroup VS wave32).
+ 		namespace Spirv = ShaderRecompiler::Spirv;
++		const char* radv_perftest = std::getenv("RADV_PERFTEST");
++		graphics.ge_wave32_forced =
++		    graphics.subgroup_size_control_enabled && graphics.min_subgroup_size <= 32u &&
++		    radv_perftest != nullptr && std::strstr(radv_perftest, "gewave32") != nullptr;
+ 		const bool wide = graphics.subgroup_size > 32u;
+ 		const Spirv::HostWaveClusters clusters {
+-		    .vertex = wide,
++		    .vertex = wide && !graphics.ge_wave32_forced,
+ 		    .pixel  = wide && graphics.GraphicsSubgroupSize(vk::ShaderStageFlagBits::eFragment, 32u) == 0u,
+ 		    .mesh   = wide && graphics.GraphicsSubgroupSize(vk::ShaderStageFlagBits::eMeshEXT, 32u) == 0u};
+ 		Spirv::SetHostWaveClusters(clusters);
+-- 
+2.56.1
+

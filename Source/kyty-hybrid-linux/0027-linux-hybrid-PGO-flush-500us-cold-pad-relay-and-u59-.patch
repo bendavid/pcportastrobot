@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 13 Dec 2026 18:43:31 +0100
+Subject: [PATCH] linux: hybrid PGO flush 500us cold pad relay and u59-preset
+ tuning
+
+Flushes LLVM PGO profiles on hybrid exit before host _exit(), halves KytyPadRelay polling to 500 us on a cold thread (ASTROHYBRID_PAD_POLL_US), and enables verified zero-quality-loss GPU/CP/codegen switches in u59-preset.json.
+---
+ src/hybrid/kytyGpuBridge.cpp | 46 +++++++++++++++++++++++++++++-------
+ tools/u59-preset.json        | 17 ++++++++++++-
+ 2 files changed, 53 insertions(+), 10 deletions(-)
+
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index d999c9b0..3176f20e 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -15,6 +15,7 @@
+ #include "hybrid/kytyGpuApi.h"
+ 
+ #include "common/abi.h"
++#include "common/cpuPlacement.h"
+ #include "common/emulatorConfig.h"
+ #include "common/guestLoad.h"
+ #include "common/hostException.h"
+@@ -289,14 +290,20 @@ void ApplyPadOutput(int handle, uint32_t& seen, KytyGpuPadOutput& applied) {
+ 	applied      = out;
+ }
+ 
+-// The relay's poll interval (ASTROHYBRID_PAD_POLL_MS, 1-16, default 1). The DualSense reports every
+-// 4 ms over USB and the game reads its pad once per frame; at 4 ms the relay added 0-4 ms (2 on
+-// average) between Kyty's pad state and the host's, at 1 ms 0-1.
+-std::chrono::milliseconds RelayInterval() {
+-	static const std::chrono::milliseconds interval = [] {
+-		const char* value = std::getenv("ASTROHYBRID_PAD_POLL_MS");
+-		const int   ms    = value != nullptr ? std::atoi(value) : 1;
+-		return std::chrono::milliseconds(ms >= 1 && ms <= 16 ? ms : 1);
++// The relay's poll interval (ASTROHYBRID_PAD_POLL_US, 200-16000, default 500 us; or legacy
++// ASTROHYBRID_PAD_POLL_MS, 1-16). Halving the old 1 ms poll cuts average pad-to-game relay lag
++// from 0.5 ms to 0.25 ms with negligible CPU cost on a cold CCD1 thread.
++std::chrono::microseconds RelayInterval() {
++	static const std::chrono::microseconds interval = [] {
++		if (const char* us_env = std::getenv("ASTROHYBRID_PAD_POLL_US"); us_env != nullptr) {
++			const int us = std::atoi(us_env);
++			return std::chrono::microseconds(us >= 200 && us <= 16000 ? us : 500);
++		}
++		if (const char* ms_env = std::getenv("ASTROHYBRID_PAD_POLL_MS"); ms_env != nullptr) {
++			const int ms = std::atoi(ms_env);
++			return std::chrono::microseconds((ms >= 1 && ms <= 16 ? ms : 1) * 1000);
++		}
++		return std::chrono::microseconds(500);
+ 	}();
+ 	return interval;
+ }
+@@ -306,6 +313,7 @@ void Relay() {
+ #if defined(__linux__)
+ 	pthread_setname_np(pthread_self(), "KytyPadRelay");
+ #endif
++	Common::PlaceCurrentThreadCold();
+ 	if (Controller::PadInit() != 0) {
+ 		Log(2, "input relay: Kyty's PadInit failed");
+ 		return;
+@@ -333,7 +341,7 @@ void Relay() {
+ 	float prev_q[4]  = {0.0f, 0.0f, 0.0f, 1.0f};
+ 	auto  prev_time  = std::chrono::steady_clock::now();
+ 	bool  prev_valid = false;
+-	Log(0, "input relay: motion sensors %s, polled every %lld ms", motion ? "-> host" : "not relayed",
++	Log(0, "input relay: motion sensors %s, polled every %lld us", motion ? "-> host" : "not relayed",
+ 	    static_cast<long long>(RelayInterval().count()));
+ 	uint32_t         output_seen = 0;
+ 	KytyGpuPadOutput output_applied {};
+@@ -487,6 +495,23 @@ void* BridgeFunction(const char* name) {
+ void* g_staged[g_row_count];
+ bool  g_stage_only = false;
+ 
++#if defined(KYTY_PGO_GENERATE)
++extern "C" void __llvm_profile_set_filename(const char*);
++extern "C" int  __llvm_profile_write_file(void);
++static void     FlushHybridPgoProfile() {
++	const char* file = std::getenv("KYTY_PGO_FILE");
++	if (file == nullptr || *file == '\0') {
++		file = std::getenv("LLVM_PROFILE_FILE");
++	}
++	if (file != nullptr && *file != '\0') {
++		__llvm_profile_set_filename(file);
++		const int rc = __llvm_profile_write_file();
++		std::printf("PGO: hybrid flush to %s %s\n", file, rc == 0 ? "ok" : "failed");
++		std::fflush(stdout);
++	}
++}
++#endif
++
+ int ApiInit(const KytyGpuHostCallbacks* host) {
+ 	if (host == nullptr) {
+ 		return KYTY_GPU_E_ARGUMENT;
+@@ -713,6 +738,9 @@ void RendererThread() {
+ 		}
+ 		g_renderer_ready.notify_all();
+ 		Libs::Graphics::WindowRun();
++#if defined(KYTY_PGO_GENERATE)
++		FlushHybridPgoProfile();
++#endif
+ 		if (!g_shutdown_requested.load(std::memory_order_acquire)) {
+ 			if (g_host.request_exit != nullptr) {
+ 				Log(0, "renderer: the window was closed, asking the host to exit");
+diff --git a/tools/u59-preset.json b/tools/u59-preset.json
+index 6eb16b77..2ca6227f 100644
+--- a/tools/u59-preset.json
++++ b/tools/u59-preset.json
+@@ -104,5 +104,20 @@
+   "KYTY_DEVICE_FAULT_EXT": "1",
+   "KYTY_REBIND_AFTER_JOIN": "1",
+   "KYTY_STENCIL_TARGETS_APART": "1",
+-  "KYTY_PAD_STATE_COALESCE": "1"
++  "KYTY_PAD_STATE_COALESCE": "1",
++  "KYTY_SUBMIT_WAIT_BEFORE_SIGNAL": "1",
++  "KYTY_BDA_SYNC_PER_SUBMISSION": "1",
++  "KYTY_CP_CPU_ONLY_QUERY": "1",
++  "KYTY_BUFFER_LRU_SKIP": "1",
++  "KYTY_LANE_LOCAL": "1",
++  "KYTY_LANE_LOCAL_UNIFORM_LOADS": "1",
++  "KYTY_BRANCHLESS_LOADS": "1",
++  "KYTY_SHORT_F32_HELPERS": "1",
++  "KYTY_FOLD_LANE_MASKS": "1",
++  "KYTY_CFG_CLONE_EXITS": "1",
++  "KYTY_DEPTH_RO_STORE_NONE": "1",
++  "KYTY_RT_NODE_BUDGET": "0",
++  "KYTY_SUBMIT_MIN_INTERVAL_US": "1000",
++  "KYTY_GFX_SLICE_DRAWS": "512",
++  "KYTY_IDLE_FLUSH_DRAWS": "32"
+ }
+-- 
+2.56.1
+

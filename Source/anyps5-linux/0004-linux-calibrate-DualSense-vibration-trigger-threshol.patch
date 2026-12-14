@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Mon, 14 Dec 2026 11:26:08 +0100
+Subject: [PATCH] linux: calibrate DualSense vibration trigger threshold and
+ kickback hysteresis
+
+In PlaySquadron Go! (final_shooting) and Penguin stages, Astro Bot sets
+Mode 3 vibration at Position=1.0 (zone 9, 12 Hz, amplitude 6/8) and
+gates laser firing solely on scePadGetTriggerEffectState() returning
+SCE_PAD_TRIGGER_EFFECT_STATE_VIBRATION_IS_FIRING (7). Requiring raw
+travel >= 231 (pos = travel * 10 / 256 >= 9) with zero hysteresis caused
+12 Hz actuator kickback at zone 9 to bounce travel below 231 and cut off
+firing while raw-analog ship visuals stayed active.
+
+Calibrate Mode 3/6 vibration zone engagement across the DualSense active
+stroke (zone * 20, ~71% at zone 9) and latch per-trigger vibrationFiring
+with a 40-unit release hysteresis band across per-frame effect refreshes.
+---
+ core/libs/prx/libScePad/src/PadState.cpp | 50 +++++++++++++++++++++---
+ 1 file changed, 44 insertions(+), 6 deletions(-)
+
+diff --git a/core/libs/prx/libScePad/src/PadState.cpp b/core/libs/prx/libScePad/src/PadState.cpp
+index 0f300270d0..eee91387c2 100644
+--- a/core/libs/prx/libScePad/src/PadState.cpp
++++ b/core/libs/prx/libScePad/src/PadState.cpp
+@@ -47,6 +47,7 @@ namespace {
+         std::uint64_t pressedAt = 0;
+         std::uint64_t lastReadAt = 0;
+         std::uint64_t readInterval = 0;
++        bool vibrationFiring[2] = {false, false};
+         bool connected = false;
+     };
+ 
+@@ -425,20 +426,53 @@ void Pad::SetTriggerCommand(int trigger, const std::uint8_t* command) {
+ namespace {
+ 
+ constexpr int TriggerPressedMin = 8;
++// DualSense 0x26 vibration engages across the active trigger stroke (~71% at zone 9) and its
++// 10-12 Hz actuator kicks the lever backward while vibrating; keep VIBRATION_IS_FIRING latched
++// across that kickback until the trigger releases past the hysteresis band.
++constexpr int TriggerVibZoneStep = 20;
++constexpr int TriggerVibHysteresis = 40;
+ 
+-std::int32_t TriggerState(const std::uint8_t* command, int travel) {
++int TriggerVibThreshold(int zone, bool wasFiring) {
++    const int engage = zone <= 0 ? TriggerPressedMin : std::min(zone, 9) * TriggerVibZoneStep;
++    return wasFiring ? std::max(TriggerPressedMin, engage - TriggerVibHysteresis) : engage;
++}
++
++std::int32_t TriggerState(const std::uint8_t* command, int travel, bool& wasFiring) {
+     std::uint32_t mode = 0;
+     std::memcpy(&mode, command, 4);
+     const std::uint8_t* data = command + 8;
+-    const int pos = std::clamp(travel, 0, 255) * 10 / 256;
++    const int clamped = std::clamp(travel, 0, 255);
++    const int pos = clamped * 10 / 256;
+     const bool pressed = travel >= TriggerPressedMin;
++    if (mode != 3 && mode != 6) wasFiring = false;
+     switch (mode) {
+         case 1: return pressed && data[1] != 0 && pos >= data[0] ? 2 : 1;
+         case 2: return pos >= data[1] ? 5 : pos >= data[0] ? 4 : 3;
+-        case 3: return pressed && data[1] != 0 && data[2] != 0 && pos >= data[0] ? 7 : 6;
++        case 3: {
++            if (data[1] == 0 || data[2] == 0) {
++                wasFiring = false;
++                return 6;
++            }
++            const bool active = clamped >= TriggerVibThreshold(data[0], wasFiring);
++            wasFiring = active;
++            return active ? 7 : 6;
++        }
+         case 4: return pressed && data[pos] != 0 ? 2 : 1;
+         case 5: return pressed && pos >= data[0] ? 2 : 1;
+-        case 6: return pressed && data[0] != 0 && data[1 + pos] != 0 ? 7 : 6;
++        case 6: {
++            if (!pressed || data[0] == 0) {
++                wasFiring = false;
++                return 6;
++            }
++            const int vpos = std::min(9, clamped / TriggerVibZoneStep);
++            bool active = data[1 + vpos] != 0;
++            if (!active && wasFiring) {
++                const int hpos = std::min(9, (clamped + TriggerVibHysteresis) / TriggerVibZoneStep);
++                active = data[1 + hpos] != 0;
++            }
++            wasFiring = active;
++            return active ? 7 : 6;
++        }
+         default: return 0;
+     }
+ }
+@@ -456,10 +490,14 @@ void Pad::GetTriggerEffectState(int port, std::int32_t* states) {
+     states[1] = 0;
+     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
+     std::lock_guard lock(stateMutex);
+-    const auto& slot = slots[port];
++    auto& slot = slots[port];
+     for (int trigger = 0; trigger < 2; ++trigger) {
+         const auto& request = slot.output.trigger[trigger];
+-        if (request.hasCommand) states[trigger] = TriggerState(request.command, TriggerTravel(slot.state, trigger));
++        if (request.hasCommand) {
++            states[trigger] = TriggerState(request.command, TriggerTravel(slot.state, trigger), slot.vibrationFiring[trigger]);
++        } else {
++            slot.vibrationFiring[trigger] = false;
++        }
+     }
+ }
+ 
+-- 
+2.56.1
+

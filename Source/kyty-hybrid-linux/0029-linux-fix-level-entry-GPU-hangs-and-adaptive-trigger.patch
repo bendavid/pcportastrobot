@@ -1,0 +1,667 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Mon, 14 Dec 2026 11:26:08 +0100
+Subject: [PATCH] linux: fix level-entry GPU hangs and adaptive-trigger
+ vibration hysteresis
+
+Fixes GPU hangs (amdgpu ring gfx_0.0.0 timeout) on level entry and
+inconsistent firing under high-zone Mode 3/6 adaptive-trigger vibration:
+
+- Remove KYTY_BDA_SYNC_PER_SUBMISSION=1 and KYTY_RT_NODE_BUDGET=0 from
+  tools/u59-preset.json (restoring safe epoch-based BDA sync and the
+  8192 BVH traversal loop cap; verify mode showed 3.63 GB of live
+  mid-submission BDA uploads on hero_aloy that the submission gate
+  deferred), and switch KYTY_PIPELINE_FAST_FIRST from "1" to "nvidia"
+  per pipelineFastFirst.h's AMD TDR warning.
+- Add force_sync to PrepareBda()/SynchronizeBdaBuffers() and force it
+  for bda_writes and uses_bvh dispatches even if someone opts into
+  KYTY_BDA_SYNC_PER_SUBMISSION=1.
+- Fix Compute -> ReadOnly-CS -> Graphics/Transfer memory visibility loss
+  in CommandBuffer (track m_pending_cs_write_non_cs separately so
+  CS->CS barriers do not clear non-compute visibility before graphics,
+  indirect, or transfer consumers).
+- Guard LaneLocal Wave32 translation: reject V_MOVRELS_B32 in
+  PreScanSpillVgprs() and verify zero ReadLane/WriteLane instructions
+  survive EliminateReadLane() (falling back to standard wave64 if any
+  remain).
+- Apply eAllowVaryingSubgroupSize to TessellationEvaluation (using its
+  own vertex_info[index]) under RADV_PERFTEST=gewave32 to match
+  SpirvEmitter's wave_clusters disable.
+- Restore full graphics/attachment/indirect dstAccessMask bits in
+  PostUpscaleBarrier() (renderPssr.cpp).
+- Calibrate Mode 3/6 vibration TriggerEffectState thresholds across the
+  DualSense active stroke (zone * 20, ~71% at zone 9) with 40-unit
+  release hysteresis so 10-12 Hz actuator kickback cannot drop
+  VIBRATION_IS_FIRING (e.g. Astro Bot PlaySquadron Go!).
+---
+ .../host_gpu/renderer/cache/bufferCache.cpp   |   7 +-
+ .../host_gpu/renderer/cache/bufferCache.h     |   4 +-
+ src/graphics/host_gpu/renderer/context.cpp    |  32 +++---
+ .../host_gpu/renderer/pipeline/shaders.cpp    |  10 +-
+ src/graphics/host_gpu/renderer/render.h       |  14 ++-
+ .../host_gpu/renderer/renderCompute.cpp       |   4 +-
+ .../host_gpu/renderer/renderContext.cpp       |   4 +-
+ .../host_gpu/renderer/renderContext.h         |   2 +-
+ src/graphics/host_gpu/renderer/renderPssr.cpp |  15 ++-
+ .../shader/recompiler/ShaderRecompiler.cpp    | 102 +++++++++++-------
+ .../frontend/translate/LaneLocal.cpp          |   4 +-
+ .../frontend/translate/Translate.cpp          |   2 +-
+ .../recompiler/frontend/translate/Translate.h |   3 +-
+ src/libs/controller.cpp                       |  61 ++++++++---
+ tests/ControllerSettingsTests.cpp             |  47 ++++++++
+ tools/u59-preset.json                         |   4 +-
+ 16 files changed, 221 insertions(+), 94 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+index f5944be9..c0e66664 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.cpp
+@@ -5682,7 +5682,7 @@ void BufferCache::InvalidateBdaSynchronization() noexcept {
+ 	                                                     std::memory_order_relaxed)) {}
+ }
+ 
+-void BufferCache::SynchronizeBdaBuffers(const RangeSet& mapped_ranges) {
++void BufferCache::SynchronizeBdaBuffers(const RangeSet& mapped_ranges, bool force_sync) {
+ 	// KYTY_BDA_SYNC_EPOCH (syncEpoch.h): once per synchronization epoch. After a completed pass,
+ 	// memory the pass left clean can only need an upload again within the same epoch through a
+ 	// guest CPU write, which races the draws that follow (the first pass of the next epoch uploads
+@@ -5710,8 +5710,11 @@ void BufferCache::SynchronizeBdaBuffers(const RangeSet& mapped_ranges) {
+ 	// have uploaded it. New buffers and GPU mapping changes still run the pass (structure epoch): a
+ 	// new buffer's pages start CPU-dirty and have never been uploaded. KYTY_BDA_SYNC_PER_SUBMISSION=
+ 	// verify runs those passes and counts what they upload (the bytes 1 would defer).
++	// force_sync bypasses the submission gate for bda_writes / BVH dispatches so an epoch-crossing
++	// CPU update is never deferred behind stale pointers.
+ 	const auto per_submission  = g_bda_sync_per_submission.Get();
+-	const bool same_submission = per_submission != 0 && submission == m_bda_synced_submission &&
++	const bool same_submission = !force_sync && per_submission != 0 &&
++	                             submission == m_bda_synced_submission &&
+ 	                             structure == m_bda_synced_structure;
+ 	if (same_submission && per_submission == 1) {
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::BdaSyncSubmissionSkips);
+diff --git a/src/graphics/host_gpu/renderer/cache/bufferCache.h b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+index 6e03e60e..2c3a840a 100644
+--- a/src/graphics/host_gpu/renderer/cache/bufferCache.h
++++ b/src/graphics/host_gpu/renderer/cache/bufferCache.h
+@@ -289,7 +289,9 @@ public:
+ 	[[nodiscard]] bool GpuDirtyMirrorMatches(uint64_t vaddr, uint64_t size);
+ 	void               ProcessFaultBuffer();
+ 	// Caller holds the mapped-range lock. Cache/tracker iteration remains on the GPU thread.
+-	void               SynchronizeBdaBuffers(const RangeSet& mapped_ranges);
++	// force_sync: bypass KYTY_BDA_SYNC_PER_SUBMISSION when an epoch moved (required for bda_writes
++	// and Software RT BVH traversals where stale pointers can spin indefinitely).
++	void               SynchronizeBdaBuffers(const RangeSet& mapped_ranges, bool force_sync = false);
+ 	// Map/unmap callers may run outside the GPU thread, under the mapped-range lock.
+ 	void               InvalidateBdaSynchronization() noexcept;
+ 	void               RunGarbageCollector();
+diff --git a/src/graphics/host_gpu/renderer/context.cpp b/src/graphics/host_gpu/renderer/context.cpp
+index 7092c7e1..74c7cdba 100644
+--- a/src/graphics/host_gpu/renderer/context.cpp
++++ b/src/graphics/host_gpu/renderer/context.cpp
+@@ -296,7 +296,7 @@ CommandSink CommandBuffer::Sink() const {
+ CommandSink CommandBuffer::DispatchSink() const {
+ 	EXIT_IF(IsInvalid());
+ 	if (m_internal_recording == 0 && BarrierBatchEnabled()) {
+-		FlushBarriers();
++		FlushBarriers(/*for_compute_dispatch=*/true);
+ 		m_recorded_since_flush = true;
+ 		m_epoch_clean          = false;
+ 		m_overlap_open         = false;
+@@ -355,9 +355,10 @@ void CommandBuffer::ResetBarrierState() const {
+ 	m_feedback_keep.reset();
+ 	m_overlap_open         = false;
+ 	m_overlap_lds          = false;
+-	m_pending_cs           = false;
+-	m_pending_cs_write     = false;
+-	m_overlapped_cs_write  = false;
++	m_pending_cs              = false;
++	m_pending_cs_write        = false;
++	m_pending_cs_write_non_cs = false;
++	m_overlapped_cs_write     = false;
+ 	m_non_cs_since_barrier = true;
+ 	m_gds_synced_stages    = {};
+ }
+@@ -403,19 +404,22 @@ void CommandBuffer::RequestComputePostBarrier(bool has_writes) const {
+ 		m_buffer.pipelineBarrier2(dependency);
+ 		return;
+ 	}
+-	m_pending_cs           = true;
+-	m_pending_cs_write     |= has_writes | std::exchange(m_overlapped_cs_write, false);
+-	m_recorded_since_flush = true;
+-	m_gds_synced_stages    = {};
++	const bool wrote          = has_writes | std::exchange(m_overlapped_cs_write, false);
++	m_pending_cs              = true;
++	m_pending_cs_write       |= wrote;
++	m_pending_cs_write_non_cs |= wrote;
++	m_recorded_since_flush    = true;
++	m_gds_synced_stages       = {};
+ }
+ 
+ void CommandBuffer::MaterializeComputePostBarrier() const {
+-	if (!m_pending_cs) {
++	if (!m_pending_cs && !m_pending_cs_write_non_cs) {
+ 		return;
+ 	}
+-	const bool wrote   = m_pending_cs_write;
+-	m_pending_cs       = false;
+-	m_pending_cs_write = false;
++	const bool wrote          = m_pending_cs_write || m_pending_cs_write_non_cs;
++	m_pending_cs              = false;
++	m_pending_cs_write        = false;
++	m_pending_cs_write_non_cs = false;
+ 	constexpr auto dst_stages = vk::PipelineStageFlagBits2::eAllGraphics |
+ 	                            vk::PipelineStageFlagBits2::eComputeShader |
+ 	                            vk::PipelineStageFlagBits2::eTransfer;
+@@ -824,8 +828,8 @@ static bool CoversNonCsToCompute(const vk::MemoryBarrier2& m) noexcept {
+ 	return src_ok && src_acc && dst_ok && dst_acc;
+ }
+ 
+-void CommandBuffer::FlushBarriers() const {
+-	if (m_pending_cs) {
++void CommandBuffer::FlushBarriers(bool for_compute_dispatch) const {
++	if (m_pending_cs || (!for_compute_dispatch && m_pending_cs_write_non_cs)) {
+ 		MaterializeComputePostBarrier();
+ 	}
+ 	if (m_pending.Empty()) {
+diff --git a/src/graphics/host_gpu/renderer/pipeline/shaders.cpp b/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
+index 62be5c8a..8d05f844 100644
+--- a/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
++++ b/src/graphics/host_gpu/renderer/pipeline/shaders.cpp
+@@ -284,10 +284,12 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
+ 		auto&      stage     = shader_stages[index];
+ 		const bool is_mesh   = stage.stage == vk::ShaderStageFlagBits::eMeshEXT;
+ 		const bool is_vertex = stage.stage == vk::ShaderStageFlagBits::eVertex;
+-		if (is_vertex) {
+-			if (vs_input_info.stage &&
+-			    (vs_input_info.stage.program->lane_local ||
+-			     (graphics.ge_wave32_forced && vs_input_info.stage.program->wave_size == 32u)) &&
++		const bool is_tes    = stage.stage == vk::ShaderStageFlagBits::eTessellationEvaluation;
++		if (is_vertex || is_tes) {
++			const auto* info = index < vertex_info.size() ? &vertex_info[index] : nullptr;
++			if (info != nullptr && info->stage &&
++			    (info->stage.program->lane_local ||
++			     (graphics.ge_wave32_forced && info->stage.program->wave_size == 32u)) &&
+ 			    graphics.subgroup_size_control_enabled) {
+ 				stage.flags |= vk::PipelineShaderStageCreateFlagBits::eAllowVaryingSubgroupSize;
+ 			}
+diff --git a/src/graphics/host_gpu/renderer/render.h b/src/graphics/host_gpu/renderer/render.h
+index 0265f20e..a3ef9b1e 100644
+--- a/src/graphics/host_gpu/renderer/render.h
++++ b/src/graphics/host_gpu/renderer/render.h
+@@ -306,7 +306,7 @@ public:
+ 	void RequestUploadCopy(vk::Buffer source, vk::Buffer destination,
+ 	                       std::span<const vk::BufferCopy> regions) const;
+ 	// Records the pending batch now (no-op when empty).
+-	void FlushBarriers() const;
++	void FlushBarriers(bool for_compute_dispatch = false) const;
+ 	// KYTY_DISPATCH_OVERLAP (see DispatchOverlapEnabled()). After a direct guest dispatch and its
+ 	// ShaderAccess request: the chain is open while nothing else happens in this command buffer.
+ 	// lds: the dispatch uses emulated LDS (never overlapped).
+@@ -330,7 +330,7 @@ public:
+ 	[[nodiscard]] bool TakeDispatchOverlap(bool lds, bool take) const;
+ 	// Whether anything is pending, and whether queued upload copies are (RequestUploadCopy).
+ 	[[nodiscard]] bool HasPendingBarriers() const noexcept {
+-		return !m_pending.Empty() || m_pending_cs;
++		return !m_pending.Empty() || m_pending_cs || m_pending_cs_write_non_cs;
+ 	}
+ 	[[nodiscard]] bool HasPendingUploads() const noexcept { return !m_pending.uploads.empty(); }
+ 	// True when the GDS buffer has already been synchronized for `dst_stages` before the active
+@@ -569,9 +569,13 @@ private:
+ 	// KYTY_DISPATCH_OVERLAP: NoteGuestDispatch() since anything else happened (TakeDispatchOverlap).
+ 	mutable bool                    m_overlap_open         = false;
+ 	mutable bool                    m_overlap_lds          = false;
+-	mutable bool                    m_pending_cs           = false;
+-	mutable bool                    m_pending_cs_write     = false;
+-	mutable bool                    m_overlapped_cs_write  = false;
++	mutable bool                    m_pending_cs              = false;
++	mutable bool                    m_pending_cs_write        = false;
++	// Earlier compute writes already synced to eComputeShader (or overlapped), but not yet made
++	// visible to non-compute stages (eAllGraphics / eTransfer). Cleared only when
++	// MaterializeComputePostBarrier() emits a full post-compute barrier.
++	mutable bool                    m_pending_cs_write_non_cs = false;
++	mutable bool                    m_overlapped_cs_write     = false;
+ 	mutable bool                    m_non_cs_since_barrier = true;
+ 	// Shader stages for which the GDS buffer has been synced before the active rendering pass.
+ 	mutable vk::PipelineStageFlags2 m_gds_synced_stages {};
+diff --git a/src/graphics/host_gpu/renderer/renderCompute.cpp b/src/graphics/host_gpu/renderer/renderCompute.cpp
+index bbcd2606..82eebad5 100644
+--- a/src/graphics/host_gpu/renderer/renderCompute.cpp
++++ b/src/graphics/host_gpu/renderer/renderCompute.cpp
+@@ -613,7 +613,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	FindBuffers(bindings, !program.info.uses_dma && RebindAfterJoinEnabled());
+ 	CpGaps::Phase(CpGaps::Cat::DispatchBda);
+ 	if (program.info.uses_dma) {
+-		m_context.PrepareBda();
++		m_context.PrepareBda(program.info.bda_writes || program.info.uses_bvh);
+ 	}
+ 	if (program.info.uses_bvh) {
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::RtStubDispatches);
+@@ -901,7 +901,7 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
+ 	FindBuffers(bindings, !program.info.uses_dma && RebindAfterJoinEnabled());
+ 	CpGaps::Phase(CpGaps::Cat::DispatchBda);
+ 	if (program.info.uses_dma) {
+-		m_context.PrepareBda();
++		m_context.PrepareBda(program.info.bda_writes || program.info.uses_bvh);
+ 	}
+ 	if (program.info.uses_bvh) {
+ 		Profiler::CountFrameEvent(Profiler::FrameEvent::RtStubDispatches);
+diff --git a/src/graphics/host_gpu/renderer/renderContext.cpp b/src/graphics/host_gpu/renderer/renderContext.cpp
+index 2b9ac9ac..900055f8 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.cpp
++++ b/src/graphics/host_gpu/renderer/renderContext.cpp
+@@ -387,13 +387,13 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
+ 	m_gpu->SendCommandSync(unmap);
+ }
+ 
+-void RenderContext::PrepareBda() {
++void RenderContext::PrepareBda(bool force_sync) {
+ 	if (!m_bda_logged) {
+ 		Log::WriteToConsoleAndLog("GPU: using buffer device address (BDA) shader memory access.\n");
+ 		m_bda_logged = true;
+ 	}
+ 	std::shared_lock lock(m_mapped_ranges_mutex);
+-	m_buffer_cache.SynchronizeBdaBuffers(m_mapped_ranges);
++	m_buffer_cache.SynchronizeBdaBuffers(m_mapped_ranges, force_sync);
+ 	m_fault_process_pending = true;
+ }
+ 
+diff --git a/src/graphics/host_gpu/renderer/renderContext.h b/src/graphics/host_gpu/renderer/renderContext.h
+index 8d87a367..943a6233 100644
+--- a/src/graphics/host_gpu/renderer/renderContext.h
++++ b/src/graphics/host_gpu/renderer/renderContext.h
+@@ -154,7 +154,7 @@ public:
+ 	void ResyncHostProtection(uint64_t vaddr, uint64_t size) {
+ 		m_page_manager.ResyncHostProtection(vaddr, size);
+ 	}
+-	void               PrepareBda();
++	void               PrepareBda(bool force_sync = false);
+ 	void               RunGarbageCollector();
+ 	// KYTY_VRAM_STATS (vramStats.h): one GPU memory report (GPU thread).
+ 	void               ReportVram();
+diff --git a/src/graphics/host_gpu/renderer/renderPssr.cpp b/src/graphics/host_gpu/renderer/renderPssr.cpp
+index 3e77a673..de1f19ad 100644
+--- a/src/graphics/host_gpu/renderer/renderPssr.cpp
++++ b/src/graphics/host_gpu/renderer/renderPssr.cpp
+@@ -39,17 +39,22 @@ struct PssrParameters {
+ 	uint32_t output_channels[4];
+ };
+ 
+-// Narrow post-upscaler barrier: FidelityFX runs compute passes writing only the output image.
++// Post-upscaler barrier: FidelityFX runs compute passes writing the output image; make writes
++// visible to all graphics, compute, and transfer consumers (including attachments/UI).
+ void PostUpscaleBarrier(CommandBuffer& buffer, vk::CommandBuffer command) {
+ 	constexpr auto src_stage  = vk::PipelineStageFlagBits2::eComputeShader;
+ 	constexpr auto src_access = vk::AccessFlagBits2::eShaderWrite;
+ 	constexpr auto dst_stage  = vk::PipelineStageFlagBits2::eAllGraphics |
+ 	                            vk::PipelineStageFlagBits2::eComputeShader |
+ 	                            vk::PipelineStageFlagBits2::eTransfer;
+-	constexpr auto dst_access = vk::AccessFlagBits2::eShaderRead |
+-	                            vk::AccessFlagBits2::eShaderWrite |
+-	                            vk::AccessFlagBits2::eTransferRead |
+-	                            vk::AccessFlagBits2::eTransferWrite;
++	constexpr auto dst_access =
++	    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
++	    vk::AccessFlagBits2::eVertexAttributeRead | vk::AccessFlagBits2::eIndexRead |
++	    vk::AccessFlagBits2::eUniformRead | vk::AccessFlagBits2::eIndirectCommandRead |
++	    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite |
++	    vk::AccessFlagBits2::eDepthStencilAttachmentRead |
++	    vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
++	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
+ 	if (BarrierBatchEnabled()) {
+ 		buffer.RequestMemoryBarrier(src_stage, src_access, dst_stage, dst_access,
+ 		                            BarrierOrigin::ShaderAccess);
+diff --git a/src/graphics/shader/recompiler/ShaderRecompiler.cpp b/src/graphics/shader/recompiler/ShaderRecompiler.cpp
+index f990631b..2cfb26d4 100644
+--- a/src/graphics/shader/recompiler/ShaderRecompiler.cpp
++++ b/src/graphics/shader/recompiler/ShaderRecompiler.cpp
+@@ -897,44 +897,72 @@ TranslateResult TranslateProgram(std::span<const uint32_t> code, const CompileOp
+ 			     static_cast<uint64_t>(embedded_fetch.loads.size()));
+ 		}
+ 	}
+-	Frontend::TranslateOptions translate_options {
+-	    .stage            = options.stage,
+-	    .wave_size        = options.wave_size,
+-	    .shader_hash      = options.shader_hash,
+-	    .user_data_base   = options.user_data_base,
+-	    .user_data_count  = static_cast<uint32_t>(options.user_data.size()),
+-	    .input_info       = options.input_info,
+-	    .embedded_fetch   = embedded_fetch.loads.empty() ? nullptr : &embedded_fetch,
++	auto translate_and_eliminate = [&](bool allow_lane_local) {
++		Frontend::TranslateOptions translate_options {
++		    .stage            = options.stage,
++		    .wave_size        = options.wave_size,
++		    .shader_hash      = options.shader_hash,
++		    .user_data_base   = options.user_data_base,
++		    .user_data_count  = static_cast<uint32_t>(options.user_data.size()),
++		    .input_info       = options.input_info,
++		    .embedded_fetch   = embedded_fetch.loads.empty() ? nullptr : &embedded_fetch,
++		    .allow_lane_local = allow_lane_local,
++		};
++		LOGF("%s phase begin: stage=%s hash=0x%016" PRIx64 " IR TranslateProgram\n",
++		     GetDumpLabel(options), StageName(options.stage), options.shader_hash);
++		auto program = Frontend::TranslateProgram(decoded, cfg, translate_options);
++		LOGF("%s phase end: stage=%s hash=0x%016" PRIx64 " IR TranslateProgram blocks=%" PRIu64
++		     " elapsed_ms=%" PRIu64 "\n",
++		     GetDumpLabel(options), StageName(options.stage), options.shader_hash,
++		     static_cast<uint64_t>(program.blocks.size()), phase_ms());
++		IR::RewriteToSsa(program.blocks);
++		IR::ConstantPropagationPass(program.blocks, program.wave_size);
++		IR::ResolveControlFlowIdentities(program);
++		IR::RemoveIdentities(program.blocks);
++		IR::EliminateDeadCode(program.blocks);
++		// KYTY_FOLD_LANE_MASKS (default off): mask reads that fold can make select conditions and phis
++		// identical, so fold until stable; before read-lane elimination, which then sees the folded
++		// EXEC of a lane reduction (x || !x is every lane).
++		for (int round = 0; round < 4 && IR::FoldLaneMasks(program) != 0; round++) {
++			IR::ConstantPropagationPass(program.blocks, program.wave_size);
++			IR::ResolveControlFlowIdentities(program);
++			IR::RemoveIdentities(program.blocks);
++			IR::EliminateDeadCode(program.blocks);
++		}
++		const auto read_lane_stats = IR::EliminateReadLane(program, program.wave_size);
++		if (read_lane_stats.rewritten_reads != 0) {
++			LOGF("%s read-lane elimination: reads=%" PRIu32 "\n", GetDumpLabel(options),
++			     read_lane_stats.rewritten_reads);
++			IR::ConstantPropagationPass(program.blocks, program.wave_size);
++			IR::ResolveControlFlowIdentities(program);
++			IR::RemoveIdentities(program.blocks);
++			IR::EliminateDeadCode(program.blocks);
++		}
++		return program;
+ 	};
+-	LOGF("%s phase begin: stage=%s hash=0x%016" PRIx64 " IR TranslateProgram\n",
+-	     GetDumpLabel(options), StageName(options.stage), options.shader_hash);
+-	auto ir = Frontend::TranslateProgram(decoded, cfg, translate_options);
+-	LOGF("%s phase end: stage=%s hash=0x%016" PRIx64 " IR TranslateProgram blocks=%" PRIu64
+-	     " elapsed_ms=%" PRIu64 "\n",
+-	     GetDumpLabel(options), StageName(options.stage), options.shader_hash,
+-	     static_cast<uint64_t>(ir.blocks.size()), phase_ms());
+-	IR::RewriteToSsa(ir.blocks);
+-	IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
+-	IR::ResolveControlFlowIdentities(ir);
+-	IR::RemoveIdentities(ir.blocks);
+-	IR::EliminateDeadCode(ir.blocks);
+-	// KYTY_FOLD_LANE_MASKS (default off): mask reads that fold can make select conditions and phis
+-	// identical, so fold until stable; before read-lane elimination, which then sees the folded
+-	// EXEC of a lane reduction (x || !x is every lane).
+-	for (int round = 0; round < 4 && IR::FoldLaneMasks(ir) != 0; round++) {
+-		IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
+-		IR::ResolveControlFlowIdentities(ir);
+-		IR::RemoveIdentities(ir.blocks);
+-		IR::EliminateDeadCode(ir.blocks);
+-	}
+-	const auto read_lane_stats = IR::EliminateReadLane(ir, ir.wave_size);
+-	if (read_lane_stats.rewritten_reads != 0) {
+-		LOGF("%s read-lane elimination: reads=%" PRIu32 "\n", GetDumpLabel(options),
+-		     read_lane_stats.rewritten_reads);
+-		IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
+-		IR::ResolveControlFlowIdentities(ir);
+-		IR::RemoveIdentities(ir.blocks);
+-		IR::EliminateDeadCode(ir.blocks);
++	auto ir = translate_and_eliminate(true);
++	if (ir.lane_local) {
++		bool has_surviving_lane_op = false;
++		for (const auto* block: ir.blocks) {
++			for (const auto& inst: *block) {
++				const auto op = inst.GetOpcode();
++				if (op == IR::ValueOpcode::ReadLane || op == IR::ValueOpcode::WriteLane) {
++					has_surviving_lane_op = true;
++					break;
++				}
++			}
++			if (has_surviving_lane_op) {
++				break;
++			}
++		}
++		if (has_surviving_lane_op) {
++			// A surviving ReadLane/WriteLane with guest lane >= 32 would drop writes or read
++			// undefined data on a 32-lane host wave; fall back to standard wave64 translation.
++			LOGF("%s LaneLocal fallback: stage=%s hash=0x%016" PRIx64
++			     " has surviving ReadLane/WriteLane after EliminateReadLane\n",
++			     GetDumpLabel(options), StageName(options.stage), options.shader_hash);
++			ir = translate_and_eliminate(false);
++		}
+ 	}
+ 	LowerTessellationMemory(ir, options);
+ 	// KYTY_DUMP_STDOUT=1 with the early dump: the decoded ISA and the IR that resource tracking is
+diff --git a/src/graphics/shader/recompiler/frontend/translate/LaneLocal.cpp b/src/graphics/shader/recompiler/frontend/translate/LaneLocal.cpp
+index 2a50e03a..5efd7426 100644
+--- a/src/graphics/shader/recompiler/frontend/translate/LaneLocal.cpp
++++ b/src/graphics/shader/recompiler/frontend/translate/LaneLocal.cpp
+@@ -1578,8 +1578,8 @@ private:
+ 			for (uint32_t k = 0; k < count && op.reg + k < 256; ++k) non_spill.set(op.reg + k);
+ 		};
+ 		for (const auto& inst: m_program.instructions) {
+-			if (inst.opcode == Opcode::V_MOVRELD_B32) {
+-				// Dynamic VGPR write could alias any VGPR.
++			if (inst.opcode == Opcode::V_MOVRELD_B32 || inst.opcode == Opcode::V_MOVRELS_B32) {
++				// Dynamic VGPR write or read could alias a spill VGPR.
+ 				return;
+ 			}
+ 			if (inst.opcode == Opcode::V_WRITELANE_B32) {
+diff --git a/src/graphics/shader/recompiler/frontend/translate/Translate.cpp b/src/graphics/shader/recompiler/frontend/translate/Translate.cpp
+index b5c595df..27e179a9 100644
+--- a/src/graphics/shader/recompiler/frontend/translate/Translate.cpp
++++ b/src/graphics/shader/recompiler/frontend/translate/Translate.cpp
+@@ -1104,7 +1104,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph&
+ 	IR::Program result;
+ 	result.stage               = options.stage;
+ 	result.wave_size           = options.wave_size;
+-	if (options.wave_size == 64u && GetCodegenOptions().lane_local) {
++	if (options.allow_lane_local && options.wave_size == 64u && GetCodegenOptions().lane_local) {
+ 		const bool nvidia_compute =
+ 		    options.stage == ShaderType::Compute && GetHostComputeSubgroups32() &&
+ 		    options.input_info.compute != nullptr &&
+diff --git a/src/graphics/shader/recompiler/frontend/translate/Translate.h b/src/graphics/shader/recompiler/frontend/translate/Translate.h
+index dbb8e12c..7b30a26f 100644
+--- a/src/graphics/shader/recompiler/frontend/translate/Translate.h
++++ b/src/graphics/shader/recompiler/frontend/translate/Translate.h
+@@ -29,7 +29,8 @@ struct TranslateOptions {
+ 	uint32_t                      user_data_base      = 0;
+ 	uint32_t                      user_data_count     = 64;
+ 	ShaderStageInputInfo          input_info;
+-	const EmbeddedFetchPlan*      embedded_fetch = nullptr;
++	const EmbeddedFetchPlan*      embedded_fetch   = nullptr;
++	bool                          allow_lane_local = true;
+ };
+ 
+ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& cfg,
+diff --git a/src/libs/controller.cpp b/src/libs/controller.cpp
+index f35b729a..d4b928c3 100644
+--- a/src/libs/controller.cpp
++++ b/src/libs/controller.cpp
+@@ -197,6 +197,7 @@ private:
+ 	PadTriggerEffectParam  m_trigger_effect {};
+ 	// Every effect the game set, for scePadGetTriggerEffectState (m_trigger_effect only keeps sent ones).
+ 	PadTriggerEffectParam  m_state_effect {};
++	std::array<bool, 2>    m_vibration_firing {};
+ 	// Setting changes share the output lock; audio only needs an atomic scale snapshot.
+ 	std::array<std::atomic<uint32_t>, 3> m_setting_steps {};
+ };
+@@ -459,13 +460,27 @@ enum TriggerState : int32_t {
+ // such as Astro Bot wait for the weapon or feedback state before acting on L2/R2; the state
+ // stayed 0 before, so those actions never happened.
+ // Travel below which a trigger counts as released (analog rest noise).
+-constexpr int TRIGGER_PRESSED_MIN = 8;
++constexpr int TRIGGER_PRESSED_MIN    = 8;
++// DualSense 0x26 vibration engages across the active trigger stroke (~71% at zone 9) and its
++// 10-12 Hz actuator kicks the lever backward while vibrating; keep VIBRATION_IS_FIRING latched
++// across that kickback until the trigger releases past the hysteresis band.
++constexpr int TRIGGER_VIB_ZONE_STEP  = 20;
++constexpr int TRIGGER_VIB_HYSTERESIS = 40;
+ 
+-int32_t TriggerEffectState(const PadTriggerEffectCommand& command, int value) {
+-	const int pos = std::clamp(value, 0, 255) * 10 / 256;
++static int TriggerVibThreshold(int zone, bool was_firing) {
++	const int engage = zone <= 0 ? TRIGGER_PRESSED_MIN : std::min(zone, 9) * TRIGGER_VIB_ZONE_STEP;
++	return was_firing ? std::max(TRIGGER_PRESSED_MIN, engage - TRIGGER_VIB_HYSTERESIS) : engage;
++}
++
++int32_t TriggerEffectState(const PadTriggerEffectCommand& command, int value, bool& was_firing) {
++	const int  clamped = std::clamp(value, 0, 255);
++	const int  pos     = clamped * 10 / 256;
+ 	// A feedback trigger pushes, and a vibration trigger fires, only while it is pressed: an effect from
+ 	// position 0 on an untouched trigger is "no force" (Astro's Playroom waits for the change).
+ 	const bool pressed = value >= TRIGGER_PRESSED_MIN;
++	if (command.mode != 3 && command.mode != 6) {
++		was_firing = false;
++	}
+ 	switch (command.mode) {
+ 		case 1: // feedback: resistance from position data[0], strength data[1]
+ 			return pressed && command.data[1] != 0 && pos >= command.data[0] ? TRIGGER_STATE_FEEDBACK_IS_PUSHING
+@@ -477,19 +492,32 @@ int32_t TriggerEffectState(const PadTriggerEffectCommand& command, int value) {
+ 			return pos >= command.data[0] ? TRIGGER_STATE_WEAPON_ALMOST_PRESSED
+ 			                              : TRIGGER_STATE_WEAPON_NOT_PRESSED;
+ 		case 3: // vibration from position data[0], amplitude data[1], frequency data[2]
+-			return pressed && command.data[1] != 0 && command.data[2] != 0 && pos >= command.data[0]
+-			           ? TRIGGER_STATE_VIBRATION_IS_FIRING
+-			           : TRIGGER_STATE_VIBRATION_NOT_FIRING;
++			if (command.data[1] == 0 || command.data[2] == 0) {
++				was_firing = false;
++				return TRIGGER_STATE_VIBRATION_NOT_FIRING;
++			}
++			was_firing = clamped >= TriggerVibThreshold(command.data[0], was_firing);
++			return was_firing ? TRIGGER_STATE_VIBRATION_IS_FIRING : TRIGGER_STATE_VIBRATION_NOT_FIRING;
+ 		case 4: // multiple-position feedback: strength per position
+ 			return pressed && command.data[pos] != 0 ? TRIGGER_STATE_FEEDBACK_IS_PUSHING
+ 			                              : TRIGGER_STATE_FEEDBACK_NO_FORCE;
+ 		case 5: // slope feedback from position data[0]
+ 			return pressed && pos >= command.data[0] ? TRIGGER_STATE_FEEDBACK_IS_PUSHING
+ 			                              : TRIGGER_STATE_FEEDBACK_NO_FORCE;
+-		case 6: // multiple-position vibration: frequency data[0], amplitude per position
+-			return pressed && command.data[0] != 0 && command.data[1 + pos] != 0
+-			           ? TRIGGER_STATE_VIBRATION_IS_FIRING
+-			           : TRIGGER_STATE_VIBRATION_NOT_FIRING;
++		case 6: { // multiple-position vibration: frequency data[0], amplitude per position
++			if (!pressed || command.data[0] == 0) {
++				was_firing = false;
++				return TRIGGER_STATE_VIBRATION_NOT_FIRING;
++			}
++			const int vpos   = std::min(9, clamped / TRIGGER_VIB_ZONE_STEP);
++			bool      active = command.data[1 + vpos] != 0;
++			if (!active && was_firing) {
++				const int hpos = std::min(9, (clamped + TRIGGER_VIB_HYSTERESIS) / TRIGGER_VIB_ZONE_STEP);
++				active         = command.data[1 + hpos] != 0;
++			}
++			was_firing = active;
++			return active ? TRIGGER_STATE_VIBRATION_IS_FIRING : TRIGGER_STATE_VIBRATION_NOT_FIRING;
++		}
+ 		default: return 0;
+ 	}
+ }
+@@ -614,6 +642,7 @@ void GameController::SetDevices(int active_id) {
+ 	m_vibration_until    = 0;
+ 	m_trigger_effect     = {};
+ 	m_state_effect       = {};
++	m_vibration_firing   = {};
+ }
+ 
+ // KYTY_PAD_STATE_COALESCE=1 (default off): an input event that changes no button and no touch
+@@ -1169,10 +1198,14 @@ void GameController::GetTriggerEffectState(int32_t* state) {
+ 	Common::LockGuard lock(m_mutex);
+ 	const int axes[2] = {static_cast<int>(Controller::Axis::TriggerLeft), static_cast<int>(Controller::Axis::TriggerRight)};
+ 	for (int i = 0; i < 2; i++) {
+-		state[i] = (m_state_effect.trigger_mask & (1u << i)) != 0
+-		               ? TriggerEffectState(m_state_effect.command[i],
+-		                                    TriggerTravel(m_state, static_cast<Controller::Axis>(axes[i])))
+-		               : 0;
++		if ((m_state_effect.trigger_mask & (1u << i)) != 0) {
++			state[i] = TriggerEffectState(m_state_effect.command[i],
++			                              TriggerTravel(m_state, static_cast<Controller::Axis>(axes[i])),
++			                              m_vibration_firing[i]);
++		} else {
++			m_vibration_firing[i] = false;
++			state[i]              = 0;
++		}
+ 	}
+ 	// The first changes, for reports from games whose trigger actions still do not react.
+ 	static int                    reports = 0;
+diff --git a/tests/ControllerSettingsTests.cpp b/tests/ControllerSettingsTests.cpp
+index 773551c8..c3e3f996 100644
+--- a/tests/ControllerSettingsTests.cpp
++++ b/tests/ControllerSettingsTests.cpp
+@@ -618,6 +618,53 @@ void TestTriggerEffectState() {
+ 	CycleSetting(Setting::TriggerEffectIntensity);
+ 	GetTriggerEffectState(state);
+ 	Check(state[0] == 7, "muting trigger effects changed the reported state");
++
++	// Zone-9 vibration (PlaySquadron Go!): engages past ~71% (180), stays firing across 12 Hz
++	// actuator kickback (down to 140) even when the game re-submits the effect every frame, and
++	// drops cleanly on release.
++	param.trigger_mask       = 1;
++	param.command[0]         = {};
++	param.command[0].mode    = 3;
++	param.command[0].data[0] = 9;
++	param.command[0].data[1] = 6;
++	param.command[0].data[2] = 12;
++	Check(PadSetTriggerEffect(1, &param) == 0, "zone-9 vibration request failed");
++	states_at(0, 0);
++	Check(state[0] == 6, "released zone-9 vibration reported firing");
++	states_at(179, 0);
++	Check(state[0] == 6, "zone-9 vibration fired before engage threshold");
++	states_at(180, 0);
++	Check(state[0] == 7, "zone-9 vibration did not fire at engage threshold");
++	Check(PadSetTriggerEffect(1, &param) == 0, "per-frame zone-9 vibration refresh failed");
++	states_at(140, 0);
++	Check(state[0] == 7, "zone-9 vibration dropped during kickback inside hysteresis band");
++	states_at(139, 0);
++	Check(state[0] == 6, "zone-9 vibration stayed latched past release threshold");
++	states_at(160, 0);
++	Check(state[0] == 6, "zone-9 vibration re-engaged before threshold after release");
++
++	// Multi-position vibration (mode 6): zone-9 kickback hysteresis + mid-zone band release.
++	param.trigger_mask       = 2;
++	param.command[1]         = {};
++	param.command[1].mode    = 6;
++	param.command[1].data[0] = 12;
++	param.command[1].data[10] = 6; // zone 9 active
++	Check(PadSetTriggerEffect(1, &param) == 0, "mode-6 zone-9 request failed");
++	states_at(0, 179);
++	Check(state[1] == 6, "mode-6 zone-9 fired before engage threshold");
++	states_at(0, 180);
++	Check(state[1] == 7, "mode-6 zone-9 did not fire at engage threshold");
++	states_at(0, 140);
++	Check(state[1] == 7, "mode-6 zone-9 dropped inside hysteresis band");
++	states_at(0, 139);
++	Check(state[1] == 6, "mode-6 zone-9 stayed latched past release threshold");
++	param.command[1]         = {};
++	param.command[1].mode    = 6;
++	param.command[1].data[0] = 12;
++	param.command[1].data[4] = 5; // zone 3 only
++	Check(PadSetTriggerEffect(1, &param) == 0, "mode-6 mid-zone request failed");
++	states_at(0, 255);
++	Check(state[1] == 6, "mode-6 mid-zone stayed firing at full travel outside active zone");
+ }
+ } // namespace
+ 
+diff --git a/tools/u59-preset.json b/tools/u59-preset.json
+index d52dd4d6..4d60e0e8 100644
+--- a/tools/u59-preset.json
++++ b/tools/u59-preset.json
+@@ -80,7 +80,7 @@
+   "KYTY_PIPELINE_PREFETCH_PROGRAMS": "1",
+   "KYTY_RAM_SMALL_UPLOAD_RING": "1",
+   "KYTY_SHADER_PRECOMPILE": "1",
+-  "KYTY_PIPELINE_FAST_FIRST": "1",
++  "KYTY_PIPELINE_FAST_FIRST": "nvidia",
+   "KYTY_RT_SOFTWARE": "auto",
+   "KYTY_BINDING_LEAN_MISS": "1",
+   "KYTY_BINDING_MEMO_TOUCH": "1",
+@@ -105,7 +105,6 @@
+   "KYTY_REBIND_AFTER_JOIN": "1",
+   "KYTY_STENCIL_TARGETS_APART": "1",
+   "KYTY_PAD_STATE_COALESCE": "1",
+-  "KYTY_BDA_SYNC_PER_SUBMISSION": "1",
+   "KYTY_CP_CPU_ONLY_QUERY": "1",
+   "KYTY_BUFFER_LRU_SKIP": "1",
+   "KYTY_LANE_LOCAL": "1",
+@@ -115,7 +114,6 @@
+   "KYTY_FOLD_LANE_MASKS": "1",
+   "KYTY_CFG_CLONE_EXITS": "1",
+   "KYTY_DEPTH_RO_STORE_NONE": "1",
+-  "KYTY_RT_NODE_BUDGET": "0",
+   "KYTY_SUBMIT_MIN_INTERVAL_US": "1000",
+   "KYTY_GFX_SLICE_DRAWS": "512",
+   "KYTY_IDLE_FLUSH_DRAWS": "32"
+-- 
+2.56.1
+

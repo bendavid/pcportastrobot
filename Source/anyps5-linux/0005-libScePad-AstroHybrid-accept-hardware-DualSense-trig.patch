@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Mon, 14 Dec 2026 12:42:54 +0100
+Subject: [PATCH] libScePad/AstroHybrid: accept hardware DualSense trigger
+ state via ABI 1.6
+
+Bump AstroHybrid host callbacks to ABI 1.6 by appending
+publishPadTriggerState, forwarding Kyty's DualSense HID trigger-effect
+status (SCE_PAD_TRIGGER_EFFECT_STATE_* 0..7, or -1 when unavailable/muted)
+into libScePad via PadPublishTriggerStateForPort_nid_postfix.
+
+In Pad::GetTriggerEffectState, prefer the real DualSense MCU status when
+it matches the trigger's active effect class (keeping synthetic vibration
+hysteresis synced in case hardware later disconnects or mutes), and fall
+back seamlessly to the calibrated synthetic model otherwise. Clear cached
+hardware state when the game switches a trigger's effect class.
+---
+ core/libs/prx/libAstroHybridHost/Export.cpp  | 12 +++--
+ core/libs/prx/libScePad/include/PadState.hpp |  2 +
+ core/libs/prx/libScePad/src/PadState.cpp     | 56 +++++++++++++++++++-
+ core/libs/tests/GuestPad.cpp                 | 47 ++++++++++++++++
+ 4 files changed, 112 insertions(+), 5 deletions(-)
+
+diff --git a/core/libs/prx/libAstroHybridHost/Export.cpp b/core/libs/prx/libAstroHybridHost/Export.cpp
+index b5551727b0..a791209f02 100644
+--- a/core/libs/prx/libAstroHybridHost/Export.cpp
++++ b/core/libs/prx/libAstroHybridHost/Export.cpp
+@@ -17,7 +17,7 @@
+ 
+ namespace {
+ 
+-constexpr std::uint32_t KytyGpuAbiVersion = (1u << 16u) | 5u;
++constexpr std::uint32_t KytyGpuAbiVersion = (1u << 16u) | 6u;
+ 
+ struct PadTouch {
+     std::uint16_t x;
+@@ -83,9 +83,10 @@ struct HostCallbacks {
+     void (*requestExit)(void* user, int code);
+     int (*fetchPadOutput)(void* user, int port, std::uint32_t* seen, PadOutput* out);
+     void (*publishPadMotion)(void* user, int port, const PadMotion* motion);
++    void (*publishPadTriggerState)(void* user, int port, const std::int32_t* state);
+ };
+ 
+-static_assert(sizeof(HostCallbacks) == 104);
++static_assert(sizeof(HostCallbacks) == 112);
+ 
+ struct Registration {
+     KernelEqueue eq;
+@@ -191,6 +192,11 @@ void PublishPadMotion(void*, int port, const PadMotion* motion) {
+     g_padMotionValid[port].store(true, std::memory_order_release);
+ }
+ 
++void PublishPadTriggerState(void*, int port, const std::int32_t* state) {
++    if (state == nullptr) return;
++    PadPublishTriggerStateForPort_nid_postfix(port, state);
++}
++
+ void PublishPad(void*, int port, const PadState* state) {
+     if (state == nullptr) return;
+     PadInputState input{};
+@@ -237,7 +243,7 @@ int FetchPadOutput(void*, int port, std::uint32_t* seen, PadOutput* out) {
+     return 1;
+ }
+ 
+-const HostCallbacks g_callbacks{sizeof(HostCallbacks), KytyGpuAbiVersion, nullptr, Log, AddGpuEvent, DeleteGpuEvent, DeliverEvent, nullptr, nullptr, DonateGuestRange, PublishPad, RequestExit, FetchPadOutput, PublishPadMotion};
++const HostCallbacks g_callbacks{sizeof(HostCallbacks), KytyGpuAbiVersion, nullptr, Log, AddGpuEvent, DeleteGpuEvent, DeliverEvent, nullptr, nullptr, DonateGuestRange, PublishPad, RequestExit, FetchPadOutput, PublishPadMotion, PublishPadTriggerState};
+ 
+ float g_reportedToneMapPeak = 0.0f;
+ 
+diff --git a/core/libs/prx/libScePad/include/PadState.hpp b/core/libs/prx/libScePad/include/PadState.hpp
+index 69719c9ad7..cd60f3b691 100644
+--- a/core/libs/prx/libScePad/include/PadState.hpp
++++ b/core/libs/prx/libScePad/include/PadState.hpp
+@@ -69,6 +69,7 @@ void SetLightBar(int port, bool valid, std::uint8_t r, std::uint8_t g, std::uint
+ void SetLightBar(bool valid, std::uint8_t r, std::uint8_t g, std::uint8_t b);
+ void SetTriggerCommand(int port, int trigger, const std::uint8_t* command);
+ void SetTriggerCommand(int trigger, const std::uint8_t* command);
++void SetHardwareTriggerEffectState(int port, const std::int32_t* states);
+ void GetTriggerEffectState(int port, std::int32_t* states);
+ void ResetOrientation(int port = 0);
+ void SetMotionEnabled(int port, bool enabled);
+@@ -83,6 +84,7 @@ bool IsConnected(int port);
+ 
+ extern "C" void PadPublishInput_nid_postfix(const PadInputState& input);
+ extern "C" void PadPublishInputForPort_nid_postfix(int port, const PadInputState& input);
++extern "C" void PadPublishTriggerStateForPort_nid_postfix(int port, const std::int32_t* states);
+ extern "C" void PadReportInputFailure_nid_postfix(std::exception_ptr error);
+ extern "C" bool PadFetchOutput_nid_postfix(std::uint32_t* seenSequence, PadOutputState* out);
+ extern "C" bool PadFetchOutputForPort_nid_postfix(int port, std::uint32_t* seenSequence, PadOutputState* out);
+diff --git a/core/libs/prx/libScePad/src/PadState.cpp b/core/libs/prx/libScePad/src/PadState.cpp
+index eee91387c2..c3c05dd732 100644
+--- a/core/libs/prx/libScePad/src/PadState.cpp
++++ b/core/libs/prx/libScePad/src/PadState.cpp
+@@ -48,6 +48,7 @@ namespace {
+         std::uint64_t lastReadAt = 0;
+         std::uint64_t readInterval = 0;
+         bool vibrationFiring[2] = {false, false};
++        std::int32_t hardwareTriggerState[2] = {-1, -1};
+         bool connected = false;
+     };
+ 
+@@ -147,6 +148,8 @@ void Pad::Initialize() {
+             slots[i].pressedSinceRead = 0;
+             slots[i].lastReadAt = 0;
+             slots[i].readInterval = 0;
++            slots[i].hardwareTriggerState[0] = -1;
++            slots[i].hardwareTriggerState[1] = -1;
+         }
+     }
+     initialized = true;
+@@ -413,7 +416,23 @@ void Pad::SetTriggerCommand(int port, int trigger, const std::uint8_t* command)
+     req.hasCommand = true;
+     std::memcpy(req.command, command, sizeof(req.command));
+     std::lock_guard lock(stateMutex);
+-    auto& output = slots[port].output;
++    auto& slot = slots[port];
++    auto& output = slot.output;
++    const auto effectClass = [](std::uint32_t m) -> int {
++        switch (m) {
++            case 0: return 0;
++            case 1:
++            case 4:
++            case 5: return 1;
++            case 2: return 2;
++            case 3:
++            case 6: return 3;
++            default: return -1;
++        }
++    };
++    if (!output.trigger[trigger].hasCommand || effectClass(output.trigger[trigger].mode) != effectClass(req.mode)) {
++        slot.hardwareTriggerState[trigger] = -1;
++    }
+     output.trigger[trigger] = req;
+     output.triggerTouched = true;
+     ++output.sequence;
+@@ -423,6 +442,16 @@ void Pad::SetTriggerCommand(int trigger, const std::uint8_t* command) {
+     SetTriggerCommand(0, trigger, command);
+ }
+ 
++void Pad::SetHardwareTriggerEffectState(int port, const std::int32_t* states) {
++    if (port < 0 || port >= PAD_MAX_CONTROLLERS || states == nullptr) return;
++    std::lock_guard lock(stateMutex);
++    auto& slot = slots[port];
++    for (int trigger = 0; trigger < 2; ++trigger) {
++        const std::int32_t v = states[trigger];
++        slot.hardwareTriggerState[trigger] = (v >= 0 && v <= 7) ? v : -1;
++    }
++}
++
+ namespace {
+ 
+ constexpr int TriggerPressedMin = 8;
+@@ -483,6 +512,19 @@ int TriggerTravel(const PadInputState& state, int trigger) {
+     return analog == 0 && (state.buttons & button) != 0 ? 255 : analog;
+ }
+ 
++bool HardwareTriggerStateMatchesMode(std::int32_t hwState, std::uint32_t mode) {
++    switch (mode) {
++        case 0: return hwState == 0;
++        case 1:
++        case 4:
++        case 5: return hwState == 1 || hwState == 2;
++        case 2: return hwState == 3 || hwState == 4 || hwState == 5;
++        case 3:
++        case 6: return hwState == 6 || hwState == 7;
++        default: return false;
++    }
++}
++
+ }
+ 
+ void Pad::GetTriggerEffectState(int port, std::int32_t* states) {
+@@ -494,7 +536,13 @@ void Pad::GetTriggerEffectState(int port, std::int32_t* states) {
+     for (int trigger = 0; trigger < 2; ++trigger) {
+         const auto& request = slot.output.trigger[trigger];
+         if (request.hasCommand) {
+-            states[trigger] = TriggerState(request.command, TriggerTravel(slot.state, trigger), slot.vibrationFiring[trigger]);
++            const std::int32_t hw = slot.hardwareTriggerState[trigger];
++            if (HardwareTriggerStateMatchesMode(hw, request.mode)) {
++                states[trigger] = hw;
++                slot.vibrationFiring[trigger] = (request.mode == 3 || request.mode == 6) && hw == 7;
++            } else {
++                states[trigger] = TriggerState(request.command, TriggerTravel(slot.state, trigger), slot.vibrationFiring[trigger]);
++            }
+         } else {
+             slot.vibrationFiring[trigger] = false;
+         }
+@@ -586,6 +634,10 @@ extern "C" void PadPublishInput_nid_postfix(const PadInputState& input) {
+     PadPublishInputForPort_nid_postfix(0, input);
+ }
+ 
++extern "C" void PadPublishTriggerStateForPort_nid_postfix(int port, const std::int32_t* states) {
++    Pad::SetHardwareTriggerEffectState(port, states);
++}
++
+ extern "C" void PadReportInputFailure_nid_postfix(std::exception_ptr error) {
+     if (!error) throw std::invalid_argument("Pad: missing input failure");
+     std::lock_guard lock(stateMutex);
+diff --git a/core/libs/tests/GuestPad.cpp b/core/libs/tests/GuestPad.cpp
+index 2c44b5634f..618dc66085 100644
+--- a/core/libs/tests/GuestPad.cpp
++++ b/core/libs/tests/GuestPad.cpp
+@@ -611,6 +611,53 @@ static void CheckTriggerEffect(int user, int handle) {
+     command(0, 2, {2, 5, 8});
+     Require(scePadSetTriggerEffect(special, param.data()) == PAD_OK && TriggerIs(0, false, 0, off, 0));
+     Require(scePadClose_nid_postfix(special) == PAD_OK);
++
++    // Hardware trigger-effect state override + calibrated synthetic fallback.
++    param.fill(0);
++    command(0, 2, {2, 7, 6});  // L2 weapon 2..7
++    command(1, 3, {9, 6, 12}); // R2 zone-9 vibration (PlaySquadron Go!)
++    param[0] = 0x3;
++    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK);
++    PadInputState trigInput{};
++    trigInput.analogButtonsL2 = 0;
++    trigInput.analogButtonsR2 = 120;
++    PadPublishInput_nid_postfix(trigInput);
++
++    std::int32_t state[2]{-1, -1};
++    // Without hardware state: synthetic reports L2 weapon not pressed (3), R2 vibration not firing (6).
++    Pad::GetTriggerEffectState(0, state);
++    Require(state[0] == 3 && state[1] == 6);
++
++    // Matching DualSense hardware states override synthetic even at low analog travel.
++    const std::int32_t hwActive[2]{5, 7};
++    PadPublishTriggerStateForPort_nid_postfix(0, hwActive);
++    Pad::GetTriggerEffectState(0, state);
++    Require(state[0] == 5 && state[1] == 7);
++
++    // Mismatched hardware state (feedback 2 on weapon/vibration) falls back cleanly to synthetic.
++    const std::int32_t hwMismatch[2]{2, 2};
++    PadPublishTriggerStateForPort_nid_postfix(0, hwMismatch);
++    Pad::GetTriggerEffectState(0, state);
++    Require(state[0] == 3 && state[1] == 6);
++
++    // Switching trigger effect class clears cached hardware state until Kyty confirms the new class.
++    PadPublishTriggerStateForPort_nid_postfix(0, hwActive);
++    Pad::GetTriggerEffectState(0, state);
++    Require(state[1] == 7);
++    param.fill(0);
++    command(1, 1, {4, 5, 0}); // R2 switches from vibration (3) to feedback (1)
++    param[0] = 0x2;
++    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK);
++    Pad::GetTriggerEffectState(0, state);
++    Require(state[0] == 5 && state[1] == 2); // R2 synthetic feedback at travel 120 (pos 4 >= 4)
++
++    // Clearing hardware state (-1,-1) restores pure synthetic mode (and clean up triggers).
++    const std::int32_t hwNone[2]{-1, -1};
++    PadPublishTriggerStateForPort_nid_postfix(0, hwNone);
++    param.fill(0);
++    param[0] = 0x3;
++    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK);
++    PadPublishInput_nid_postfix(PadInputState{});
+ }
+ 
+ static void CheckAccessibilityControllerState(int handle) {
+-- 
+2.56.1
+

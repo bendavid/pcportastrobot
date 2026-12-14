@@ -1,0 +1,885 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Mon, 14 Dec 2026 12:42:54 +0100
+Subject: [PATCH] Pad: read real DualSense HID trigger-effect status and relay
+ via ABI 1.6
+
+SDL3 does not expose the DualSense MCU adaptive-trigger telemetry nibbles
+from raw HID input reports. Add a read-only non-blocking DualSense HID tap
+(USB report 0x01 bytes 42/43/48 and Bluetooth extended report 0x31 bytes
+43/44/49) that opens the matching DualSense/DualSense Edge via kernel
+hidraw multicast on Linux (never writing and never touching libusb).
+
+Decode the hardware effect class (Off/Feedback/Weapon/Vibration) and
+actuator status nibble into SCE_PAD_TRIGGER_EFFECT_STATE_* whenever the
+report is fresh and matches the game's active effect mode, falling back to
+the calibrated synthetic model when muted, disconnected, non-DualSense, or
+transitioning modes. Expose GetHardwareTriggerEffectState and relay it to
+AnyPS5 over backward-compatible KytyGpuHostCallbacks ABI 1.6
+(publish_pad_trigger_state), with ASTROHYBRID_DUALSENSE_HID_TRIGGER_STATE=0
+as an escape hatch.
+---
+ src/hybrid/kytyGpuApi.h           |   7 +-
+ src/hybrid/kytyGpuBridge.cpp      |  31 ++-
+ src/libs/controller.cpp           | 430 +++++++++++++++++++++++++++++-
+ src/libs/controller.h             |   3 +
+ tests/ControllerSettingsTests.cpp | 156 ++++++++++-
+ 5 files changed, 605 insertions(+), 22 deletions(-)
+
+diff --git a/src/hybrid/kytyGpuApi.h b/src/hybrid/kytyGpuApi.h
+index 295bdf38..5bfdfa9e 100644
+--- a/src/hybrid/kytyGpuApi.h
++++ b/src/hybrid/kytyGpuApi.h
+@@ -21,7 +21,7 @@ extern "C" {
+ #endif
+ 
+ #define KYTY_GPU_ABI_VERSION_MAJOR 1u
+-#define KYTY_GPU_ABI_VERSION_MINOR 5u
++#define KYTY_GPU_ABI_VERSION_MINOR 6u
+ #define KYTY_GPU_ABI_VERSION ((KYTY_GPU_ABI_VERSION_MAJOR << 16u) | KYTY_GPU_ABI_VERSION_MINOR)
+ 
+ #if defined(_WIN32)
+@@ -161,6 +161,11 @@ typedef struct KytyGpuHostCallbacks {
+ 	/* ABI 1.5. The pad's motion sensors, called right before publish_pad for the same port; the
+ 	 * host's pad library derives the orientation. May be null, as in a 1.4 host's table. */
+ 	void (*publish_pad_motion)(void* user, int port, const KytyGpuPadMotion* motion);
++
++	/* ABI 1.6. Per-trigger hardware effect state (SCE_PAD_TRIGGER_EFFECT_STATE_* 0..7) read from
++	 * a real DualSense HID input report, or -1 per trigger when unavailable, muted, or mismatched
++	 * (host falls back to its synthetic model). May be null, as in a 1.5 host's table. */
++	void (*publish_pad_trigger_state)(void* user, int port, const int32_t state[2]);
+ } KytyGpuHostCallbacks;
+ 
+ /* The callback table of a 1.3 host, the oldest the DLL accepts. */
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 3176f20e..9e277f6b 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -248,14 +248,15 @@ std::atomic<bool> g_relay_stop {false};
+ // ABI 1.4: the game's pad requests reach the host's pad library; Kyty owns the controller, so the
+ // relay applies them through Kyty's own pad functions, which scale them by the controller settings
+ // and convert trigger effects for a DualSense. Only what changed is sent again.
+-void ApplyPadOutput(int handle, uint32_t& seen, KytyGpuPadOutput& applied) {
++// Returns true if a trigger-effect command was forwarded to Kyty's controller layer.
++bool ApplyPadOutput(int handle, uint32_t& seen, KytyGpuPadOutput& applied) {
+ 	namespace Controller = Libs::Controller;
+ 	if (g_host.fetch_pad_output == nullptr) {
+-		return;
++		return false;
+ 	}
+ 	KytyGpuPadOutput out {};
+ 	if (g_host.fetch_pad_output(g_host.user, 0, &seen, &out) <= 0) {
+-		return;
++		return false;
+ 	}
+ 	const uint8_t motor_large = std::max(out.vibration_large, out.audio_vibration_large);
+ 	const uint8_t motor_small = std::max(out.vibration_small, out.audio_vibration_small);
+@@ -283,11 +284,13 @@ void ApplyPadOutput(int handle, uint32_t& seen, KytyGpuPadOutput& applied) {
+ 			std::memcpy(param + 8 + 56 * trigger, out.trigger_command[trigger], 56);
+ 		}
+ 	}
+-	if (param[0] != 0) {
++	const bool trigger_updated = param[0] != 0;
++	if (trigger_updated) {
+ 		(void)Controller::PadSetTriggerEffect(handle, reinterpret_cast<const Controller::PadTriggerEffectParam*>(param));
+ 	}
+ 	out.sequence = out.sequence != 0 ? out.sequence : 1;
+ 	applied      = out;
++	return trigger_updated;
+ }
+ 
+ // The relay's poll interval (ASTROHYBRID_PAD_POLL_US, 200-16000, default 500 us; or legacy
+@@ -327,8 +330,9 @@ void Relay() {
+ 		Log(2, "input relay: Kyty opened no pad for user %d (0x%x)", user, static_cast<unsigned>(handle));
+ 		return;
+ 	}
+-	Log(0, "input relay: Kyty pad %d for user %d -> host port 0%s", handle, user,
+-	    g_host.fetch_pad_output != nullptr ? ", rumble, light bar and trigger effects <- host" : "");
++	Log(0, "input relay: Kyty pad %d for user %d -> host port 0%s%s", handle, user,
++	    g_host.fetch_pad_output != nullptr ? ", rumble, light bar and trigger effects <- host" : "",
++	    g_host.publish_pad_trigger_state != nullptr ? ", hardware trigger state -> host" : "");
+ 	// ASTROHYBRID_PAD_MOTION=1: the controller's accelerometer and gyroscope reach the host's pad
+ 	// library too (ABI 1.5), for games that read shaking or tilting. Off by default.
+ 	const char* motion_env = std::getenv("ASTROHYBRID_PAD_MOTION");
+@@ -345,7 +349,17 @@ void Relay() {
+ 	    static_cast<long long>(RelayInterval().count()));
+ 	uint32_t         output_seen = 0;
+ 	KytyGpuPadOutput output_applied {};
++	int32_t          last_hw_trigger[2] = {-2, -2};
+ 	while (!g_relay_stop.load(std::memory_order_acquire)) {
++		if (g_host.publish_pad_trigger_state != nullptr) {
++			int32_t hw_trigger[2] = {-1, -1};
++			Controller::GetHardwareTriggerEffectState(hw_trigger);
++			if (hw_trigger[0] != last_hw_trigger[0] || hw_trigger[1] != last_hw_trigger[1]) {
++				g_host.publish_pad_trigger_state(g_host.user, 0, hw_trigger);
++				last_hw_trigger[0] = hw_trigger[0];
++				last_hw_trigger[1] = hw_trigger[1];
++			}
++		}
+ 		Controller::PadData data {};
+ 		if (Controller::PadReadState(handle, &data) == 0) {
+ 			KytyGpuPadState state {};
+@@ -403,7 +417,10 @@ void Relay() {
+ 			}
+ 			g_host.publish_pad(g_host.user, 0, &state);
+ 		}
+-		ApplyPadOutput(handle, output_seen, output_applied);
++		if (ApplyPadOutput(handle, output_seen, output_applied)) {
++			last_hw_trigger[0] = -2;
++			last_hw_trigger[1] = -2;
++		}
+ 		std::this_thread::sleep_for(RelayInterval());
+ 	}
+ }
+diff --git a/src/libs/controller.cpp b/src/libs/controller.cpp
+index d4b928c3..0750310c 100644
+--- a/src/libs/controller.cpp
++++ b/src/libs/controller.cpp
+@@ -1,6 +1,7 @@
+ #include "libs/controller.h"
+ 
+ #include <SDL3/SDL.h>
++#include <SDL3/SDL_hidapi.h>
+ #include "common/assert.h"
+ #include "common/common.h"
+ #include "common/emulatorConfig.h"
+@@ -18,6 +19,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <chrono>
++#include <string>
+ #include <string_view>
+ #include <atomic>
+ #include <cmath>
+@@ -91,6 +93,287 @@ struct DualSenseEffects {
+ 
+ static_assert(sizeof(DualSenseEffects) == 32);
+ 
++struct DualSenseTriggerReport {
++	uint8_t effect[2] {}; // 0=Off, 1=Feedback, 2=Weapon, 3=Vibration ([0]=L2, [1]=R2)
++	uint8_t status[2] {}; // high nibble of trigger status byte ([0]=L2, [1]=R2)
++	uint8_t stop[2] {};   // low nibble of trigger status byte (stop location 0..9)
++	bool    bluetooth = false;
++};
++
++// Parses DualSense adaptive-trigger hardware status from a raw USB (0x01, >= 49 B) or Bluetooth
++// extended (0x31, >= 50 B) HID input report. Ignores shorter packets (such as 10-byte BT 0x01).
++bool ParseDualSenseTriggerReport(const uint8_t* data, size_t size, DualSenseTriggerReport& out) {
++	if (data == nullptr) {
++		return false;
++	}
++	const uint8_t* payload = nullptr;
++	bool           bt      = false;
++	if (data[0] == 0x01 && size >= 49) {
++		payload = data + 1;
++	} else if (data[0] == 0x31 && size >= 50) {
++		payload = data + 2;
++		bt      = true;
++	} else {
++		return false;
++	}
++	// Payload offsets (after report ID on USB, or report ID + BT header byte on BT 0x31):
++	//   41: R2 status (high nibble) | R2 stop location (low nibble)
++	//   42: L2 status (high nibble) | L2 stop location (low nibble)
++	//   47: L2 effect (high nibble) | R2 effect (low nibble)
++	const uint8_t r2_status = payload[41];
++	const uint8_t l2_status = payload[42];
++	const uint8_t effects   = payload[47];
++	out.effect[0]           = static_cast<uint8_t>((effects >> 4u) & 0x0Fu);
++	out.effect[1]           = static_cast<uint8_t>(effects & 0x0Fu);
++	out.status[0]           = static_cast<uint8_t>((l2_status >> 4u) & 0x0Fu);
++	out.status[1]           = static_cast<uint8_t>((r2_status >> 4u) & 0x0Fu);
++	out.stop[0]             = static_cast<uint8_t>(l2_status & 0x0Fu);
++	out.stop[1]             = static_cast<uint8_t>(r2_status & 0x0Fu);
++	out.bluetooth           = bt;
++	return true;
++}
++
++template <typename Char>
++static std::string NormalizeHidAddress(const Char* serial) {
++	std::string address;
++	if (serial == nullptr) {
++		return address;
++	}
++	for (; *serial != 0; ++serial) {
++		if (*serial >= '0' && *serial <= '9') {
++			address.push_back(static_cast<char>(*serial));
++		} else if (*serial >= 'a' && *serial <= 'f') {
++			address.push_back(static_cast<char>(*serial));
++		} else if (*serial >= 'A' && *serial <= 'F') {
++			address.push_back(static_cast<char>(*serial - 'A' + 'a'));
++		} else if (*serial != ':' && *serial != '-') {
++			return {};
++		}
++	}
++	return address.size() == 12 ? address : std::string {};
++}
++
++// ASTROHYBRID_DUALSENSE_HID_TRIGGER_STATE=0: disable direct DualSense HID trigger-status readback
++// and always use the synthetic travel model. Enabled (1) by default.
++static bool DualSenseHidTriggerStateEnabled() {
++	static const bool enabled = [] {
++		const char* value = std::getenv("ASTROHYBRID_DUALSENSE_HID_TRIGGER_STATE");
++		return value == nullptr || std::strcmp(value, "0") != 0;
++	}();
++	return enabled;
++}
++
++// Non-blocking read-only HID tap for a connected DualSense / DualSense Edge. On Linux each open()
++// of /dev/hidrawN receives an independent kernel multicast copy of input reports without disturbing
++// SDL's own gamepad handle. Never writes to the device and never acquires GameController::m_mutex.
++class DualSenseTriggerReader {
++public:
++	~DualSenseTriggerReader() { Close(); }
++
++	void Close() {
++		Common::LockGuard lock(m_mutex);
++		CloseLocked();
++		m_opened_id     = -1;
++		m_non_dualsense = false;
++		m_next_open_ms  = 0;
++		m_logged_active = false;
++		m_test_override = false;
++	}
++
++	void SetTestReport(const DualSenseTriggerReport* report, uint64_t timestamp_ms) {
++		Common::LockGuard lock(m_mutex);
++		if (report == nullptr) {
++			m_test_override = false;
++			m_has_report    = false;
++			return;
++		}
++		m_test_override  = true;
++		m_last_report    = *report;
++		m_last_report_ms = timestamp_ms;
++		m_has_report     = true;
++	}
++
++	bool Poll(int active_id, DualSenseTriggerReport& out) {
++		if (!DualSenseHidTriggerStateEnabled()) {
++			return false;
++		}
++		const uint64_t    now = SDL_GetTicks();
++		Common::LockGuard lock(m_mutex);
++		if (m_test_override) {
++			if (!m_has_report || now < m_last_report_ms || now - m_last_report_ms > STALE_MS) {
++				return false;
++			}
++			out = m_last_report;
++			return true;
++		}
++		if (active_id != m_opened_id) {
++			CloseLocked();
++			m_opened_id     = active_id;
++			m_non_dualsense = false;
++			m_next_open_ms  = 0;
++			m_logged_active = false;
++		}
++		if (active_id <= 0 || active_id == HOST_INPUT_CONTROLLER_ID || m_non_dualsense) {
++			return false;
++		}
++		if (m_hid == nullptr) {
++			if (now < m_next_open_ms) {
++				return false;
++			}
++			OpenLocked(active_id, now);
++			if (m_hid == nullptr) {
++				return false;
++			}
++		}
++
++		uint8_t buf[128];
++		for (int reads = 0; reads < 64; ++reads) {
++			const int n = SDL_hid_read(m_hid, buf, sizeof(buf));
++			if (n < 0) {
++				CloseLocked();
++				m_next_open_ms = now + RETRY_MS;
++				return false;
++			}
++			if (n == 0) {
++				break;
++			}
++			DualSenseTriggerReport parsed {};
++			if (ParseDualSenseTriggerReport(buf, static_cast<size_t>(n), parsed)) {
++				m_last_report    = parsed;
++				m_last_report_ms = now;
++				m_has_report     = true;
++				if (!m_logged_active) {
++					m_logged_active = true;
++					std::fprintf(stderr,
++					             "[astrohybrid 0] Pad: DualSense HID trigger-status readback active "
++					             "(%s, controller %d, %s)\n",
++					             parsed.bluetooth ? "BT 0x31" : "USB 0x01", active_id,
++					             m_opened_path.c_str());
++					std::fflush(stderr);
++				}
++			}
++		}
++
++		if (!m_has_report || now < m_last_report_ms || now - m_last_report_ms > STALE_MS) {
++			return false;
++		}
++		out = m_last_report;
++		return true;
++	}
++
++private:
++	static constexpr uint64_t STALE_MS = 500;
++	static constexpr uint64_t RETRY_MS = 2000;
++
++	void CloseLocked() {
++		if (m_hid != nullptr) {
++			SDL_hid_close(m_hid);
++			m_hid = nullptr;
++		}
++		m_opened_path.clear();
++		m_has_report = false;
++	}
++
++	void OpenLocked(int active_id, uint64_t now) {
++		SDL_LockJoysticks();
++		auto*      pad      = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(active_id));
++		const bool has_pad  = pad != nullptr;
++		const bool is_ps5   = has_pad && SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_PS5;
++		const auto vendor   = is_ps5 ? SDL_GetGamepadVendor(pad) : 0;
++		const auto product  = is_ps5 ? SDL_GetGamepadProduct(pad) : 0;
++		const auto conn     = is_ps5 ? SDL_GetGamepadConnectionState(pad) : SDL_JOYSTICK_CONNECTION_UNKNOWN;
++		const auto address  = is_ps5 ? NormalizeHidAddress(SDL_GetGamepadSerial(pad)) : std::string {};
++		SDL_UnlockJoysticks();
++
++		if (!has_pad) {
++			m_next_open_ms = now + 500;
++			return;
++		}
++		if (!is_ps5 || vendor != 0x054c || (product != 0x0ce6 && product != 0x0df2)) {
++			m_non_dualsense = true;
++			return;
++		}
++
++		const bool want_wired = conn == SDL_JOYSTICK_CONNECTION_WIRED;
++		const bool want_bt    = conn == SDL_JOYSTICK_CONNECTION_WIRELESS;
++
++		auto*       devices            = SDL_hid_enumerate(vendor, product);
++		std::string path               = {};
++		std::string fallback_path      = {};
++		bool        ambiguous          = false;
++		bool        fallback_ambiguous = false;
++		for (auto* device = devices; device != nullptr; device = device->next) {
++			if (device->path == nullptr) {
++				continue;
++			}
++#if defined(__linux__)
++			// On Linux only tap kernel hidraw (safe concurrent multicast); never open via libusb.
++			if (std::strncmp(device->path, "/dev/hidraw", 11) != 0) {
++				continue;
++			}
++#endif
++			if (device->usage_page != 0 && !(device->usage_page == 1 && device->usage == 5)) {
++				continue;
++			}
++			const bool is_bt =
++			    device->bus_type == SDL_HID_API_BUS_BLUETOOTH ||
++			    SDL_strcasestr(device->path, "00001124-0000-1000-8000-00805f9b34fb") != nullptr ||
++			    SDL_strcasestr(device->path, "bthenum") != nullptr;
++			if ((want_wired && is_bt) || (want_bt && !is_bt)) {
++				continue;
++			}
++			const auto dev_address = NormalizeHidAddress(device->serial_number);
++			if (!address.empty() && dev_address == address) {
++				if (!path.empty()) {
++					ambiguous = true;
++					break;
++				}
++				path = device->path;
++			}
++			if (address.empty() || dev_address.empty() ||
++			    SDL_strcasestr(device->path, address.c_str()) != nullptr) {
++				if (!fallback_path.empty()) {
++					fallback_ambiguous = true;
++				} else {
++					fallback_path = device->path;
++				}
++			}
++		}
++		SDL_hid_free_enumeration(devices);
++
++		const std::string& chosen =
++		    (!ambiguous && !path.empty()) ? path : (!fallback_ambiguous ? fallback_path : std::string {});
++		if (chosen.empty()) {
++			m_next_open_ms = now + RETRY_MS;
++			return;
++		}
++		SDL_hid_device* hid = SDL_hid_open_path(chosen.c_str());
++		if (hid == nullptr) {
++			m_next_open_ms = now + RETRY_MS;
++			return;
++		}
++		if (SDL_hid_set_nonblocking(hid, 1) < 0) {
++			SDL_hid_close(hid);
++			m_next_open_ms = now + RETRY_MS;
++			return;
++		}
++		m_hid         = hid;
++		m_opened_path = chosen;
++	}
++
++	Common::Mutex          m_mutex;
++	SDL_hid_device*        m_hid = nullptr;
++	std::string            m_opened_path;
++	int                    m_opened_id     = -1;
++	bool                   m_non_dualsense = false;
++	bool                   m_logged_active = false;
++	bool                   m_test_override = false;
++	bool                   m_has_report    = false;
++	uint64_t               m_next_open_ms  = 0;
++	uint64_t               m_last_report_ms = 0;
++	DualSenseTriggerReport m_last_report {};
++};
++
+ struct ControllerState {
+ 	struct Touch {
+ 		uint8_t  id   = 0;
+@@ -111,6 +394,7 @@ struct ControllerState {
+ class GameController {
+ public:
+ 	explicit GameController(int player): m_player(player) {}
++	~GameController() { m_hw_triggers.Close(); }
+ 
+ 	KYTY_CLASS_NO_COPY(GameController);
+ 
+@@ -139,6 +423,11 @@ public:
+ 	void SetLightBar(uint8_t r, uint8_t g, uint8_t b);
+ 	bool SetTriggerEffect(const PadTriggerEffectParam& param);
+ 	void GetTriggerEffectState(int32_t* state);
++	void GetHardwareTriggerEffectState(int32_t* state);
++	void CloseHardwareTriggerReader() { m_hw_triggers.Close(); }
++	void SetHardwareTriggerReportForTest(const DualSenseTriggerReport* report, uint64_t timestamp_ms) {
++		m_hw_triggers.SetTestReport(report, timestamp_ms);
++	}
+ 	void  CycleSetting(Setting setting);
+ 	float GetSettingScale(Setting setting) const;
+ 	void ReadState(ControllerState* state, bool* flag, int* count);
+@@ -198,6 +487,8 @@ private:
+ 	// Every effect the game set, for scePadGetTriggerEffectState (m_trigger_effect only keeps sent ones).
+ 	PadTriggerEffectParam  m_state_effect {};
+ 	std::array<bool, 2>    m_vibration_firing {};
++	std::array<bool, 2>    m_hw_effect_sent {};
++	DualSenseTriggerReader m_hw_triggers;
+ 	// Setting changes share the output lock; audio only needs an atomic scale snapshot.
+ 	std::array<std::atomic<uint32_t>, 3> m_setting_steps {};
+ };
+@@ -212,6 +503,7 @@ static uint32_t g_keyboard_player = 0;
+ 
+ static void RefreshPlayers();
+ static void StopHostPad(SDL_Gamepad* pad);
++static bool DualSenseEffectMatchesMode(uint8_t encoded_opcode, uint32_t ps5_mode);
+ 
+ static int KeyboardPlayer() {
+ 	return g_keyboard_player == 0 ? 0 : static_cast<int>(g_keyboard_player) - 1;
+@@ -318,6 +610,21 @@ void GameController::CycleSetting(Setting setting) {
+ 			active_id = m_active_id;
+ 			send_trig = BuildTriggerEffect(m_trigger_effect,
+ 			                               GetSettingScale(Setting::TriggerEffectIntensity), effect);
++			if (send_trig) {
++				for (int i = 0; i < 2; i++) {
++					if ((m_trigger_effect.trigger_mask & (1u << i)) != 0) {
++						const bool same_command =
++						    (m_state_effect.trigger_mask & (1u << i)) != 0 &&
++						    std::memcmp(&m_state_effect.command[i], &m_trigger_effect.command[i],
++						                sizeof(PadTriggerEffectCommand)) == 0;
++						const uint8_t opcode =
++						    i == 0 ? effect.left_trigger[0] : effect.right_trigger[0];
++						m_hw_effect_sent[i] =
++						    same_command &&
++						    DualSenseEffectMatchesMode(opcode, m_trigger_effect.command[i].mode);
++					}
++				}
++			}
+ 		}
+ 	}
+ 	if (send_vib) {
+@@ -454,6 +761,74 @@ enum TriggerState : int32_t {
+ 	TRIGGER_STATE_VIBRATION_IS_FIRING   = 7,
+ };
+ 
++static uint8_t ExpectedDualSenseEffect(uint32_t ps5_mode) {
++	switch (ps5_mode) {
++		case 0: return 0; // Off (0x05)
++		case 1:
++		case 4:
++		case 5: return 1; // Feedback (0x21)
++		case 2: return 2; // Weapon (0x25)
++		case 3:
++		case 6: return 3; // Vibration (0x26)
++		default: return 0xFF;
++	}
++}
++
++static bool DualSenseEffectMatchesMode(uint8_t encoded_opcode, uint32_t ps5_mode) {
++	switch (ps5_mode) {
++		case 0: return encoded_opcode == 0x05;
++		case 1:
++		case 4:
++		case 5: return encoded_opcode == 0x21;
++		case 2: return encoded_opcode == 0x25;
++		case 3:
++		case 6: return encoded_opcode == 0x26;
++		default: return false;
++	}
++}
++
++// Maps DualSense hardware (effect, status) nibbles to SCE_PAD_TRIGGER_EFFECT_STATE_* (0..7)
++// when the hardware's active effect class matches the game's requested PS5 mode, or -1 to fall
++// back to the synthetic travel model.
++int32_t MapDualSenseTriggerHardwareState(uint8_t hw_effect, uint8_t hw_status,
++                                         uint32_t expected_ps5_mode) {
++	const uint8_t expected = ExpectedDualSenseEffect(expected_ps5_mode);
++	if (expected == 0xFF || hw_effect != expected) {
++		return -1;
++	}
++	switch (hw_effect) {
++		case 0: return 0;
++		case 1:
++			if (hw_status == 0) {
++				return TRIGGER_STATE_FEEDBACK_NO_FORCE;
++			}
++			if (hw_status == 1) {
++				return TRIGGER_STATE_FEEDBACK_IS_PUSHING;
++			}
++			return -1;
++		case 2:
++			if (hw_status == 0) {
++				return TRIGGER_STATE_WEAPON_NOT_PRESSED;
++			}
++			if (hw_status == 1) {
++				return TRIGGER_STATE_WEAPON_ALMOST_PRESSED;
++			}
++			if (hw_status == 2) {
++				return TRIGGER_STATE_WEAPON_FULLY_PRESSED;
++			}
++			return -1;
++		case 3:
++			if (hw_status == 0) {
++				return TRIGGER_STATE_VIBRATION_NOT_FIRING;
++			}
++			if (hw_status == 1) {
++				return TRIGGER_STATE_VIBRATION_IS_FIRING;
++			}
++			return -1;
++		default: return -1;
++	}
++}
++
+ // A real DualSense reports which effect runs and where the trigger is against it. Without that
+ // report (SDL does not expose it, and other pads have no trigger motors) the state follows from the
+ // game's effect and the trigger's travel: 0..255 maps to the effect's ten positions 0..9. Games
+@@ -531,6 +906,15 @@ void GetTriggerEffectState(int32_t* state) {
+ 	g_players[0]->GetTriggerEffectState(state);
+ }
+ 
++void GetHardwareTriggerEffectState(int32_t* state) {
++	if (g_players[0] == nullptr) {
++		state[0] = -1;
++		state[1] = -1;
++		return;
++	}
++	g_players[0]->GetHardwareTriggerEffectState(state);
++}
++
+ void Initialize() {
+ 	EXIT_IF(g_players[0] != nullptr);
+ 
+@@ -567,6 +951,7 @@ void EmergencyShutdown() {
+ 	g_pad_players.clear();
+ 	for (const auto& player: g_players) {
+ 		if (player != nullptr) {
++			player->CloseHardwareTriggerReader();
+ 			player->SetDevices(-1);
+ 		}
+ 	}
+@@ -643,6 +1028,7 @@ void GameController::SetDevices(int active_id) {
+ 	m_trigger_effect     = {};
+ 	m_state_effect       = {};
+ 	m_vibration_firing   = {};
++	m_hw_effect_sent     = {};
+ }
+ 
+ // KYTY_PAD_STATE_COALESCE=1 (default off): an input event that changes no button and no touch
+@@ -1165,6 +1551,13 @@ bool GameController::SetTriggerEffect(const PadTriggerEffectParam& param) {
+ 			}
+ 		}
+ 		if (!BuildTriggerEffect(param, GetSettingScale(Setting::TriggerEffectIntensity), effect)) {
++			if ((param.trigger_mask & ~0x03u) == 0) {
++				for (int i = 0; i < 2; i++) {
++					if ((param.trigger_mask & (1u << i)) != 0) {
++						m_hw_effect_sent[i] = false;
++					}
++				}
++			}
+ 			static std::atomic<int> logged {0};
+ 			if (logged.fetch_add(1) < 16) {
+ 				for (int i = 0; i < 2; i++) {
+@@ -1184,6 +1577,8 @@ bool GameController::SetTriggerEffect(const PadTriggerEffectParam& param) {
+ 			if ((param.trigger_mask & (1u << i)) != 0) {
+ 				m_trigger_effect.trigger_mask |= static_cast<uint8_t>(1u << i);
+ 				m_trigger_effect.command[i] = param.command[i];
++				const uint8_t opcode        = i == 0 ? effect.left_trigger[0] : effect.right_trigger[0];
++				m_hw_effect_sent[i]         = DualSenseEffectMatchesMode(opcode, param.command[i].mode);
+ 			}
+ 		}
+ 		active_id = m_active_id;
+@@ -1194,14 +1589,41 @@ bool GameController::SetTriggerEffect(const PadTriggerEffectParam& param) {
+ 	return true;
+ }
+ 
+-void GameController::GetTriggerEffectState(int32_t* state) {
++void GameController::GetHardwareTriggerEffectState(int32_t* state) {
++	state[0] = -1;
++	state[1] = -1;
++	DualSenseTriggerReport hw {};
++	if (!m_hw_triggers.Poll(m_active_id.load(std::memory_order_acquire), hw)) {
++		return;
++	}
+ 	Common::LockGuard lock(m_mutex);
++	for (int i = 0; i < 2; i++) {
++		if ((m_state_effect.trigger_mask & (1u << i)) != 0 && m_hw_effect_sent[i]) {
++			state[i] = MapDualSenseTriggerHardwareState(hw.effect[i], hw.status[i],
++			                                            m_state_effect.command[i].mode);
++		}
++	}
++}
++
++void GameController::GetTriggerEffectState(int32_t* state) {
++	DualSenseTriggerReport hw {};
++	const bool             has_hw = m_hw_triggers.Poll(m_active_id.load(std::memory_order_acquire), hw);
++	Common::LockGuard      lock(m_mutex);
+ 	const int axes[2] = {static_cast<int>(Controller::Axis::TriggerLeft), static_cast<int>(Controller::Axis::TriggerRight)};
+ 	for (int i = 0; i < 2; i++) {
+ 		if ((m_state_effect.trigger_mask & (1u << i)) != 0) {
+-			state[i] = TriggerEffectState(m_state_effect.command[i],
+-			                              TriggerTravel(m_state, static_cast<Controller::Axis>(axes[i])),
+-			                              m_vibration_firing[i]);
++			const uint32_t mode     = m_state_effect.command[i].mode;
++			const int32_t  hw_state = has_hw && m_hw_effect_sent[i]
++			                              ? MapDualSenseTriggerHardwareState(hw.effect[i], hw.status[i], mode)
++			                              : -1;
++			if (hw_state >= 0) {
++				state[i]              = hw_state;
++				m_vibration_firing[i] = (mode == 3 || mode == 6) && hw_state == TRIGGER_STATE_VIBRATION_IS_FIRING;
++			} else {
++				state[i] = TriggerEffectState(m_state_effect.command[i],
++				                              TriggerTravel(m_state, static_cast<Controller::Axis>(axes[i])),
++				                              m_vibration_firing[i]);
++			}
+ 		} else {
+ 			m_vibration_firing[i] = false;
+ 			state[i]              = 0;
+diff --git a/src/libs/controller.h b/src/libs/controller.h
+index 46f69704..2f9e15e5 100644
+--- a/src/libs/controller.h
++++ b/src/libs/controller.h
+@@ -97,6 +97,9 @@ void  CycleSetting(Setting setting);
+ float GetSettingScale(Setting setting);
+ // scePadGetTriggerEffectState: per trigger, the state of the game's effect at the trigger's travel.
+ void GetTriggerEffectState(int32_t* state);
++// Per-trigger hardware effect state (0..7) read from a real DualSense HID input report, or -1 per
++// trigger when hardware readback is unavailable, muted, or does not match the game's active mode.
++void GetHardwareTriggerEffectState(int32_t* state);
+ 
+ int  PadCheckHandle(int handle);
+ bool PadInitialized();
+diff --git a/tests/ControllerSettingsTests.cpp b/tests/ControllerSettingsTests.cpp
+index c3e3f996..9b6f3f24 100644
+--- a/tests/ControllerSettingsTests.cpp
++++ b/tests/ControllerSettingsTests.cpp
+@@ -40,6 +40,18 @@ SDL_Gamepad* GetGamepadFromID(SDL_JoystickID id) {
+ SDL_GamepadType GetGamepadType(SDL_Gamepad*) {
+ 	return SDL_GAMEPAD_TYPE_PS5;
+ }
++Uint16 GetGamepadVendor(SDL_Gamepad*) {
++	return 0;
++}
++Uint16 GetGamepadProduct(SDL_Gamepad*) {
++	return 0;
++}
++SDL_JoystickConnectionState GetGamepadConnectionState(SDL_Gamepad*) {
++	return SDL_JOYSTICK_CONNECTION_UNKNOWN;
++}
++const char* GetGamepadSerial(SDL_Gamepad*) {
++	return nullptr;
++}
+ bool RumbleGamepad(SDL_Gamepad* pad, Uint16 large, Uint16 small, Uint32 duration) {
+ 	rumble.push_back({large, small, duration});
+ 	pad_rumble[reinterpret_cast<uintptr_t>(pad)] = rumble.back();
+@@ -68,20 +80,28 @@ void CloseGamepad(SDL_Gamepad* pad) {
+ void Delay(Uint32) {}
+ } // namespace Fake
+ 
+-#define SDL_GetTicks                Fake::GetTicks
+-#define SDL_GetGamepadFromID        Fake::GetGamepadFromID
+-#define SDL_GetGamepadType          Fake::GetGamepadType
+-#define SDL_RumbleGamepad           Fake::RumbleGamepad
+-#define SDL_SendGamepadEffect       Fake::SendGamepadEffect
+-#define SDL_SetGamepadLED           Fake::SetGamepadLED
+-#define SDL_GamepadHasSensor        Fake::GamepadHasSensor
+-#define SDL_SetGamepadSensorEnabled Fake::SetGamepadSensorEnabled
+-#define SDL_CloseGamepad            Fake::CloseGamepad
+-#define SDL_Delay                   Fake::Delay
++#define SDL_GetTicks                   Fake::GetTicks
++#define SDL_GetGamepadFromID           Fake::GetGamepadFromID
++#define SDL_GetGamepadType             Fake::GetGamepadType
++#define SDL_GetGamepadVendor           Fake::GetGamepadVendor
++#define SDL_GetGamepadProduct          Fake::GetGamepadProduct
++#define SDL_GetGamepadConnectionState  Fake::GetGamepadConnectionState
++#define SDL_GetGamepadSerial           Fake::GetGamepadSerial
++#define SDL_RumbleGamepad              Fake::RumbleGamepad
++#define SDL_SendGamepadEffect          Fake::SendGamepadEffect
++#define SDL_SetGamepadLED              Fake::SetGamepadLED
++#define SDL_GamepadHasSensor           Fake::GamepadHasSensor
++#define SDL_SetGamepadSensorEnabled    Fake::SetGamepadSensorEnabled
++#define SDL_CloseGamepad               Fake::CloseGamepad
++#define SDL_Delay                      Fake::Delay
+ #include "libs/controller.cpp"
+ #undef SDL_GetTicks
+ #undef SDL_GetGamepadFromID
+ #undef SDL_GetGamepadType
++#undef SDL_GetGamepadVendor
++#undef SDL_GetGamepadProduct
++#undef SDL_GetGamepadConnectionState
++#undef SDL_GetGamepadSerial
+ #undef SDL_RumbleGamepad
+ #undef SDL_SendGamepadEffect
+ #undef SDL_SetGamepadLED
+@@ -666,6 +686,121 @@ void TestTriggerEffectState() {
+ 	states_at(0, 255);
+ 	Check(state[1] == 6, "mode-6 mid-zone stayed firing at full travel outside active zone");
+ }
++
++void TestDualSenseHidTriggerReadback() {
++	// Raw HID report parsing: USB 0x01 and Bluetooth extended 0x31.
++	DualSenseTriggerReport parsed {};
++	std::array<uint8_t, 64> usb {};
++	usb[0]  = 0x01;
++	usb[42] = 0x15; // R2 status=1, stop=5
++	usb[43] = 0x23; // L2 status=2, stop=3
++	usb[48] = 0x23; // L2 effect=2 (Weapon), R2 effect=3 (Vibration)
++	Check(ParseDualSenseTriggerReport(usb.data(), usb.size(), parsed) && !parsed.bluetooth &&
++	          parsed.effect[0] == 2 && parsed.status[0] == 2 && parsed.stop[0] == 3 &&
++	          parsed.effect[1] == 3 && parsed.status[1] == 1 && parsed.stop[1] == 5,
++	      "USB 0x01 DualSense trigger report parsed incorrectly");
++
++	std::array<uint8_t, 78> bt {};
++	bt[0]  = 0x31;
++	bt[1]  = 0x02; // BT header byte
++	bt[43] = 0x10; // R2 status=1, stop=0
++	bt[44] = 0x06; // L2 status=0, stop=6
++	bt[49] = 0x11; // L2 effect=1 (Feedback), R2 effect=1 (Feedback)
++	Check(ParseDualSenseTriggerReport(bt.data(), bt.size(), parsed) && parsed.bluetooth &&
++	          parsed.effect[0] == 1 && parsed.status[0] == 0 && parsed.stop[0] == 6 &&
++	          parsed.effect[1] == 1 && parsed.status[1] == 1 && parsed.stop[1] == 0,
++	      "BT 0x31 DualSense trigger report parsed incorrectly");
++
++	// Short / unrelated packets are rejected cleanly.
++	Check(!ParseDualSenseTriggerReport(nullptr, 64, parsed), "null report accepted");
++	Check(!ParseDualSenseTriggerReport(usb.data(), 10, parsed), "10-byte basic BT 0x01 accepted");
++	Check(!ParseDualSenseTriggerReport(bt.data(), 49, parsed), "truncated BT 0x31 accepted");
++	usb[0] = 0x02;
++	Check(!ParseDualSenseTriggerReport(usb.data(), usb.size(), parsed), "non-input report accepted");
++
++	// State mapping + mismatch/invalid rejection.
++	Check(MapDualSenseTriggerHardwareState(0, 1, 0) == 0, "off mode did not ignore residual status");
++	Check(MapDualSenseTriggerHardwareState(1, 0, 1) == 1 &&
++	          MapDualSenseTriggerHardwareState(1, 1, 4) == 2 &&
++	          MapDualSenseTriggerHardwareState(1, 1, 5) == 2 &&
++	          MapDualSenseTriggerHardwareState(1, 2, 1) == -1,
++	      "feedback hardware state mapping failed");
++	Check(MapDualSenseTriggerHardwareState(2, 0, 2) == 3 &&
++	          MapDualSenseTriggerHardwareState(2, 1, 2) == 4 &&
++	          MapDualSenseTriggerHardwareState(2, 2, 2) == 5 &&
++	          MapDualSenseTriggerHardwareState(2, 3, 2) == -1,
++	      "weapon hardware state mapping failed");
++	Check(MapDualSenseTriggerHardwareState(3, 0, 3) == 6 &&
++	          MapDualSenseTriggerHardwareState(3, 1, 3) == 7 &&
++	          MapDualSenseTriggerHardwareState(3, 1, 6) == 7 &&
++	          MapDualSenseTriggerHardwareState(3, 2, 3) == -1,
++	      "vibration hardware state mapping failed");
++	Check(MapDualSenseTriggerHardwareState(2, 1, 3) == -1 &&
++	          MapDualSenseTriggerHardwareState(0, 0, 3) == -1,
++	      "effect-class mismatch did not fall back");
++
++	// End-to-end GameController selection, mute fallback, invalid-arg fallback, and staleness.
++	Controller            controller;
++	PadTriggerEffectParam param {};
++	param.trigger_mask       = 3;
++	param.command[0].mode    = 2; // L2 weapon 2..7
++	param.command[0].data[0] = 2;
++	param.command[0].data[1] = 7;
++	param.command[0].data[2] = 6;
++	param.command[1].mode    = 3; // R2 zone-9 vibration (PlaySquadron Go!)
++	param.command[1].data[0] = 9;
++	param.command[1].data[1] = 6;
++	param.command[1].data[2] = 12;
++	Check(PadSetTriggerEffect(1, &param) == 0, "hardware readback trigger setup failed");
++
++	// Keep analog travel low (below synthetic thresholds) so only hardware readback reports active.
++	SetAxis(1, Axis::TriggerLeft, 0);
++	SetAxis(1, Axis::TriggerRight, 120);
++	DualSenseTriggerReport hw {};
++	hw.effect[0] = 2;
++	hw.status[0] = 2; // Weapon fully pressed
++	hw.effect[1] = 3;
++	hw.status[1] = 1; // Vibration firing
++	g_players[0]->SetHardwareTriggerReportForTest(&hw, now);
++
++	int32_t hw_state[2] = {-2, -2};
++	int32_t state[2]    = {-2, -2};
++	GetHardwareTriggerEffectState(hw_state);
++	GetTriggerEffectState(state);
++	Check(hw_state[0] == 5 && hw_state[1] == 7, "hardware trigger readback did not return MCU states");
++	Check(state[0] == 5 && state[1] == 7, "GetTriggerEffectState did not prefer fresh hardware state");
++
++	// Mode mismatch on R2 (hardware still reporting Feedback=1 while game asked for Vibration=3).
++	hw.effect[1] = 1;
++	hw.status[1] = 1;
++	g_players[0]->SetHardwareTriggerReportForTest(&hw, now);
++	GetHardwareTriggerEffectState(hw_state);
++	GetTriggerEffectState(state);
++	Check(hw_state[0] == 5 && hw_state[1] == -1, "mismatched hardware effect was not rejected");
++	Check(state[0] == 5 && state[1] == 6, "mismatched trigger did not fall back to synthetic");
++
++	// Restore matching R2 vibration firing, then mute triggers via hotkey: hardware must yield to synthetic.
++	hw.effect[1] = 3;
++	hw.status[1] = 1;
++	g_players[0]->SetHardwareTriggerReportForTest(&hw, now);
++	SetAxis(1, Axis::TriggerRight, 200);
++	CycleSetting(Setting::TriggerEffectIntensity); // 1.0 -> 0.0 (muted)
++	GetHardwareTriggerEffectState(hw_state);
++	GetTriggerEffectState(state);
++	Check(hw_state[0] == -1 && hw_state[1] == -1, "muted triggers did not disable hardware readback");
++	Check(state[0] == 3 && state[1] == 7, "muted triggers did not fall back to synthetic travel");
++	// Cycle back to non-zero intensity (0.33): hardware readback resumes.
++	CycleSetting(Setting::TriggerEffectIntensity);
++	GetHardwareTriggerEffectState(hw_state);
++	Check(hw_state[0] == 5 && hw_state[1] == 7, "unmuting triggers did not resume hardware readback");
++
++	// Stale report (> 500 ms) falls back to synthetic.
++	now += 501;
++	GetHardwareTriggerEffectState(hw_state);
++	Check(hw_state[0] == -1 && hw_state[1] == -1, "stale hardware report did not expire");
++
++	g_players[0]->SetHardwareTriggerReportForTest(nullptr, now);
++}
+ } // namespace
+ 
+ int main() {
+@@ -679,6 +814,7 @@ int main() {
+ 	TestMaskedTriggersAndValidation();
+ 	TestIndependentOutputsAndPadSwitch();
+ 	TestTriggerEffectState();
++	TestDualSenseHidTriggerReadback();
+ 	TestMultiplayerRouting();
+ 	TestDedicatedKeyboardOutputs();
+ 	Config::Shutdown();
+-- 
+2.56.1
+

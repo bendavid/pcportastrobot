@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Fri, 18 Dec 2026 14:20:16 +0100
+Subject: [PATCH] linux: prefer A2B10G10R10 HDR swapchain format and guard FSR
+ FG formats
+
+Wayland compositors such as KWin advertise VK_FORMAT_A2R10G10B10_UNORM_PACK32
+(58) and VK_FORMAT_A2B10G10R10_UNORM_PACK32 (64) in non-deterministic order
+across sessions. Swapchain::SelectFormat previously took whichever HDR format
+appeared first. When format 58 came first, AMD FidelityFX frame generation's
+ffxApiGetSurfaceFormatVK(58) / ffxGetSurfaceFormatVK(58) returned
+FFX_API_SURFACE_FORMAT_UNKNOWN (0), causing FSR3 to create internal history
+images and SRV/UAV image views with VK_FORMAT_UNDEFINED (0) on RADV and
+produce flashing red corrupted background pixels on alternating generated
+frames.
+
+- Prefer VK_FORMAT_A2B10G10R10_UNORM_PACK32 (64) over A2R10G10B10 (58) in
+  Swapchain::SelectFormat (and B8G8R8A8 over R8G8B8A8 for SDR) so swapchain
+  format selection is deterministic regardless of compositor enumeration order.
+- Guard Fsr::CreateSwapchain, EnsureFrameGenContext, and PresentStart against
+  FFX_API_SURFACE_FORMAT_UNKNOWN so an unsupported swapchain format falls back
+  cleanly to a normal swapchain rather than passing VK_FORMAT_UNDEFINED.
+---
+ src/graphics/host_gpu/renderer/fsr.cpp        | 20 ++++++++-
+ .../presentation/window/swapchain.cpp         | 43 ++++++++++++-------
+ 2 files changed, 46 insertions(+), 17 deletions(-)
+
+diff --git a/src/graphics/host_gpu/renderer/fsr.cpp b/src/graphics/host_gpu/renderer/fsr.cpp
+index 93a980a6..3b299aa2 100644
+--- a/src/graphics/host_gpu/renderer/fsr.cpp
++++ b/src/graphics/host_gpu/renderer/fsr.cpp
+@@ -1058,6 +1058,15 @@ void EnsureFrameGenContext(uint32_t render_width, uint32_t render_height) {
+ 		attempts.push_back({attempts[i].version, false});
+ 	}
+ 
++	const uint32_t backbuffer_format = ffxApiGetSurfaceFormatVK(s.display_format);
++	if (backbuffer_format == FFX_API_SURFACE_FORMAT_UNKNOWN) {
++		std::printf("FSR FG: swapchain format %d is not supported by FidelityFX: off\n",
++		            static_cast<int>(s.display_format));
++		std::fflush(stdout);
++		s.frame_gen_failed = true;
++		return;
++	}
++
+ 	ffxReturnCode_t    result = FFX_API_RETURN_ERROR;
+ 	ffxOverrideVersion override_version {};
+ 	for (const auto& attempt: attempts) {
+@@ -1083,7 +1092,7 @@ void EnsureFrameGenContext(uint32_t render_width, uint32_t render_height) {
+ 		                         (s.checks ? FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING : 0u);
+ 		s.frame_gen_desc.displaySize      = {s.display.width, s.display.height};
+ 		s.frame_gen_desc.maxRenderSize    = {max_width, max_height};
+-		s.frame_gen_desc.backBufferFormat = ffxApiGetSurfaceFormatVK(s.display_format);
++		s.frame_gen_desc.backBufferFormat = backbuffer_format;
+ 		s.frame_gen_context               = nullptr;
+ 		g_ffx_descriptor_failures.store(0);
+ 		result = s.create(&s.frame_gen_context, &s.frame_gen_desc.header, nullptr);
+@@ -1799,7 +1808,8 @@ void PresentStart(uint64_t frame) {
+ 	// The presented frame without its HUD (fsr.h), when one was taken for it at this size.
+ 	const auto hud = std::exchange(s.present_hud, HudImage {});
+ 	if (hud.image != VK_NULL_HANDLE && hud.width == s.display.width && hud.height == s.display.height &&
+-	    hud.format == s.display_format) {
++	    hud.format == s.display_format &&
++	    ffxApiGetSurfaceFormatVK(hud.format) != FFX_API_SURFACE_FORMAT_UNKNOWN) {
+ 		config.HUDLessColor = Resource(hud.image, ffxApiGetSurfaceFormatVK(hud.format), hud.width, hud.height,
+ 		                               FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+ 		s.hud_used++;
+@@ -1847,6 +1857,12 @@ bool CreateSwapchain(const VkSwapchainCreateInfoKHR& info, VkSwapchainKHR* swapc
+ 	if (!FrameGenActive() || swapchain == nullptr) {
+ 		return false;
+ 	}
++	if (ffxApiGetSurfaceFormatVK(info.imageFormat) == FFX_API_SURFACE_FORMAT_UNKNOWN) {
++		std::printf("FSR FG: swapchain format %d is not supported by FidelityFX: normal swapchain\n",
++		            static_cast<int>(info.imageFormat));
++		std::fflush(stdout);
++		return false;
++	}
+ 	std::scoped_lock lock(s.context_mutex);
+ 	if (s.swapchain_context != nullptr) {
+ 		std::printf("FSR FG: a second swapchain is created normally\n");
+diff --git a/src/graphics/presentation/window/swapchain.cpp b/src/graphics/presentation/window/swapchain.cpp
+index a16cf31e..bc7f06f5 100644
+--- a/src/graphics/presentation/window/swapchain.cpp
++++ b/src/graphics/presentation/window/swapchain.cpp
+@@ -414,13 +414,27 @@ struct Presenter::Impl {
+ vk::SurfaceFormatKHR Swapchain::SelectFormat() {
+ 	const auto& formats  = m_window.surface_capabilities.formats;
+ 	auto&       graphics = m_window.graphic_ctx;
+-	const auto  find_hdr = [&](vk::ColorSpaceKHR color_space) {
+-		return std::ranges::find_if(formats, [&](const auto& candidate) {
+-			return candidate.colorSpace == color_space && IsHdrSwapchainFormat(candidate.format) &&
+-			       static_cast<bool>(
+-			           graphics.GetFormatProperties(candidate.format).optimalTilingFeatures &
+-			           vk::FormatFeatureFlagBits::eBlitDst);
+-		});
++	const auto  usable_hdr = [&](const vk::SurfaceFormatKHR& candidate, vk::ColorSpaceKHR color_space) {
++		return candidate.colorSpace == color_space && IsHdrSwapchainFormat(candidate.format) &&
++		       static_cast<bool>(
++		           graphics.GetFormatProperties(candidate.format).optimalTilingFeatures &
++		           vk::FormatFeatureFlagBits::eBlitDst);
++	};
++	// Prefer A2B10G10R10 (R10G10B10A2_UNORM) over A2R10G10B10: Wayland compositors such as KWin
++	// advertise both in non-deterministic order across sessions, and AMD FidelityFX frame
++	// generation only maps A2B10G10R10_UNORM_PACK32 (passing A2R10G10B10 maps to
++	// FFX_API_SURFACE_FORMAT_UNKNOWN -> VK_FORMAT_UNDEFINED inside FSR3, corrupting generated
++	// frames into flashing red over the background).
++	const auto find_hdr = [&](vk::ColorSpaceKHR color_space) {
++		if (const auto preferred = std::ranges::find_if(formats, [&](const auto& candidate) {
++			    return usable_hdr(candidate, color_space) &&
++			           candidate.format == vk::Format::eA2B10G10R10UnormPack32;
++		    });
++		    preferred != formats.end()) {
++			return preferred;
++		}
++		return std::ranges::find_if(
++		    formats, [&](const auto& candidate) { return usable_hdr(candidate, color_space); });
+ 	};
+ 	const auto hdr_format         = find_hdr(vk::ColorSpaceKHR::eHdr10St2084EXT);
+ 	const auto passthrough_format = find_hdr(vk::ColorSpaceKHR::ePassThroughEXT);
+@@ -444,14 +458,13 @@ vk::SurfaceFormatKHR Swapchain::SelectFormat() {
+ 	if (formats.size() == 1 && formats.front().format == vk::Format::eUndefined) {
+ 		return {vk::Format::eR8G8B8A8Unorm, vk::ColorSpaceKHR::eSrgbNonlinear};
+ 	}
+-	for (const auto& candidate: formats) {
+-		if (candidate.colorSpace != vk::ColorSpaceKHR::eSrgbNonlinear) {
+-			continue;
+-		}
+-		switch (candidate.format) {
+-			case vk::Format::eB8G8R8A8Unorm:
+-			case vk::Format::eR8G8B8A8Unorm: return candidate;
+-			default: break;
++	// Deterministic SDR preference (B8G8R8A8 before R8G8B8A8) regardless of compositor order.
++	for (const auto preferred: {vk::Format::eB8G8R8A8Unorm, vk::Format::eR8G8B8A8Unorm}) {
++		for (const auto& candidate: formats) {
++			if (candidate.colorSpace == vk::ColorSpaceKHR::eSrgbNonlinear &&
++			    candidate.format == preferred) {
++				return candidate;
++			}
+ 		}
+ 	}
+ 	EXIT("no supported UNORM swapchain format\n");
+-- 
+2.56.1
+

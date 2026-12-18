@@ -1,0 +1,195 @@
+From 18be4618af0d28646acfb0dea202a931f98eaa79 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Fri, 18 Dec 2026 23:16:22 +0100
+Subject: [PATCH] libScePad: remove synthetic vibration hysteresis and
+ canonicalize trigger commands
+
+Keep ABI 1.6 hardware DualSense trigger-effect readback, drop the
+synthetic Mode 3/6 vibration kickback hysteresis (restoring upstream
+zone threshold fallback when hardware readback is unavailable), and
+zero reserve[4] plus unused union payload bytes in
+ScePadTriggerEffectCommand so Astro Bot's uninitialized stack bytes no
+longer defeat deduplication or bump the pad output sequence every frame.
+---
+ core/libs/prx/libScePad/src/PadState.cpp | 76 ++++++++++--------------
+ core/libs/tests/GuestPad.cpp             | 23 ++++++-
+ 2 files changed, 53 insertions(+), 46 deletions(-)
+
+diff --git a/core/libs/prx/libScePad/src/PadState.cpp b/core/libs/prx/libScePad/src/PadState.cpp
+index c3c05dd732..c2fb3660ee 100644
+--- a/core/libs/prx/libScePad/src/PadState.cpp
++++ b/core/libs/prx/libScePad/src/PadState.cpp
+@@ -47,7 +47,6 @@ namespace {
+         std::uint64_t pressedAt = 0;
+         std::uint64_t lastReadAt = 0;
+         std::uint64_t readInterval = 0;
+-        bool vibrationFiring[2] = {false, false};
+         std::int32_t hardwareTriggerState[2] = {-1, -1};
+         bool connected = false;
+     };
+@@ -414,10 +413,33 @@ void Pad::SetTriggerCommand(int port, int trigger, const std::uint8_t* command)
+     req.valid = req.effect[0] != 0x05;
+     if (!req.valid) req.fallback = 0;
+     req.hasCommand = true;
+-    std::memcpy(req.command, command, sizeof(req.command));
++    // Canonicalize ScePadTriggerEffectCommand: zero reserve[4] (bytes 4..7) and unused union
++    // payload bytes in data[48] so uninitialized stack bytes from games never defeat deduplication.
++    std::memset(req.command, 0, sizeof(req.command));
++    std::memcpy(req.command, &mode, sizeof(mode));
++    std::size_t payloadBytes = 0;
++    switch (mode) {
++        case 0: payloadBytes = 0; break;
++        case 1: payloadBytes = 2; break;
++        case 2: payloadBytes = 3; break;
++        case 3: payloadBytes = 3; break;
++        case 4: payloadBytes = 10; break;
++        case 5: payloadBytes = 4; break;
++        case 6: payloadBytes = 11; break;
++        default: payloadBytes = 48; break;
++    }
++    if (payloadBytes > 0) std::memcpy(req.command + 8, command + 8, payloadBytes);
+     std::lock_guard lock(stateMutex);
+     auto& slot = slots[port];
+     auto& output = slot.output;
++    const auto& prev = output.trigger[trigger];
++    if (prev.hasCommand && prev.valid == req.valid && prev.mode == req.mode &&
++        prev.fallback == req.fallback &&
++        std::memcmp(prev.effect, req.effect, sizeof(req.effect)) == 0 &&
++        std::memcmp(prev.command, req.command, sizeof(req.command)) == 0) {
++        output.triggerTouched = true;
++        return;
++    }
+     const auto effectClass = [](std::uint32_t m) -> int {
+         switch (m) {
+             case 0: return 0;
+@@ -430,7 +452,7 @@ void Pad::SetTriggerCommand(int port, int trigger, const std::uint8_t* command)
+             default: return -1;
+         }
+     };
+-    if (!output.trigger[trigger].hasCommand || effectClass(output.trigger[trigger].mode) != effectClass(req.mode)) {
++    if (!prev.hasCommand || effectClass(prev.mode) != effectClass(req.mode)) {
+         slot.hardwareTriggerState[trigger] = -1;
+     }
+     output.trigger[trigger] = req;
+@@ -455,53 +477,20 @@ void Pad::SetHardwareTriggerEffectState(int port, const std::int32_t* states) {
+ namespace {
+ 
+ constexpr int TriggerPressedMin = 8;
+-// DualSense 0x26 vibration engages across the active trigger stroke (~71% at zone 9) and its
+-// 10-12 Hz actuator kicks the lever backward while vibrating; keep VIBRATION_IS_FIRING latched
+-// across that kickback until the trigger releases past the hysteresis band.
+-constexpr int TriggerVibZoneStep = 20;
+-constexpr int TriggerVibHysteresis = 40;
+ 
+-int TriggerVibThreshold(int zone, bool wasFiring) {
+-    const int engage = zone <= 0 ? TriggerPressedMin : std::min(zone, 9) * TriggerVibZoneStep;
+-    return wasFiring ? std::max(TriggerPressedMin, engage - TriggerVibHysteresis) : engage;
+-}
+-
+-std::int32_t TriggerState(const std::uint8_t* command, int travel, bool& wasFiring) {
++std::int32_t TriggerState(const std::uint8_t* command, int travel) {
+     std::uint32_t mode = 0;
+     std::memcpy(&mode, command, 4);
+     const std::uint8_t* data = command + 8;
+-    const int clamped = std::clamp(travel, 0, 255);
+-    const int pos = clamped * 10 / 256;
++    const int pos = std::clamp(travel, 0, 255) * 10 / 256;
+     const bool pressed = travel >= TriggerPressedMin;
+-    if (mode != 3 && mode != 6) wasFiring = false;
+     switch (mode) {
+         case 1: return pressed && data[1] != 0 && pos >= data[0] ? 2 : 1;
+         case 2: return pos >= data[1] ? 5 : pos >= data[0] ? 4 : 3;
+-        case 3: {
+-            if (data[1] == 0 || data[2] == 0) {
+-                wasFiring = false;
+-                return 6;
+-            }
+-            const bool active = clamped >= TriggerVibThreshold(data[0], wasFiring);
+-            wasFiring = active;
+-            return active ? 7 : 6;
+-        }
++        case 3: return pressed && data[1] != 0 && data[2] != 0 && pos >= data[0] ? 7 : 6;
+         case 4: return pressed && data[pos] != 0 ? 2 : 1;
+         case 5: return pressed && pos >= data[0] ? 2 : 1;
+-        case 6: {
+-            if (!pressed || data[0] == 0) {
+-                wasFiring = false;
+-                return 6;
+-            }
+-            const int vpos = std::min(9, clamped / TriggerVibZoneStep);
+-            bool active = data[1 + vpos] != 0;
+-            if (!active && wasFiring) {
+-                const int hpos = std::min(9, (clamped + TriggerVibHysteresis) / TriggerVibZoneStep);
+-                active = data[1 + hpos] != 0;
+-            }
+-            wasFiring = active;
+-            return active ? 7 : 6;
+-        }
++        case 6: return pressed && data[0] != 0 && data[1 + pos] != 0 ? 7 : 6;
+         default: return 0;
+     }
+ }
+@@ -532,19 +521,16 @@ void Pad::GetTriggerEffectState(int port, std::int32_t* states) {
+     states[1] = 0;
+     if (port < 0 || port >= PAD_MAX_CONTROLLERS) return;
+     std::lock_guard lock(stateMutex);
+-    auto& slot = slots[port];
++    const auto& slot = slots[port];
+     for (int trigger = 0; trigger < 2; ++trigger) {
+         const auto& request = slot.output.trigger[trigger];
+         if (request.hasCommand) {
+             const std::int32_t hw = slot.hardwareTriggerState[trigger];
+             if (HardwareTriggerStateMatchesMode(hw, request.mode)) {
+                 states[trigger] = hw;
+-                slot.vibrationFiring[trigger] = (request.mode == 3 || request.mode == 6) && hw == 7;
+             } else {
+-                states[trigger] = TriggerState(request.command, TriggerTravel(slot.state, trigger), slot.vibrationFiring[trigger]);
++                states[trigger] = TriggerState(request.command, TriggerTravel(slot.state, trigger));
+             }
+-        } else {
+-            slot.vibrationFiring[trigger] = false;
+         }
+     }
+ }
+diff --git a/core/libs/tests/GuestPad.cpp b/core/libs/tests/GuestPad.cpp
+index 618dc66085..0b2d525321 100644
+--- a/core/libs/tests/GuestPad.cpp
++++ b/core/libs/tests/GuestPad.cpp
+@@ -612,12 +612,33 @@ static void CheckTriggerEffect(int user, int handle) {
+     Require(scePadSetTriggerEffect(special, param.data()) == PAD_OK && TriggerIs(0, false, 0, off, 0));
+     Require(scePadClose_nid_postfix(special) == PAD_OK);
+ 
+-    // Hardware trigger-effect state override + calibrated synthetic fallback.
++    // Hardware trigger-effect state override + synthetic fallback.
+     param.fill(0);
+     command(0, 2, {2, 7, 6});  // L2 weapon 2..7
+     command(1, 3, {9, 6, 12}); // R2 zone-9 vibration (PlaySquadron Go!)
+     param[0] = 0x3;
+     Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK);
++
++    // Uninitialized reserve[4] and unused union payload bytes are canonicalized to zero and
++    // must not bump the output sequence when the logical trigger command is unchanged.
++    const PadOutputState baselineOut = OutputOf(0);
++    Require(baselineOut.trigger[1].command[4] == 0 && baselineOut.trigger[1].command[5] == 0 &&
++            baselineOut.trigger[1].command[6] == 0 && baselineOut.trigger[1].command[7] == 0 &&
++            baselineOut.trigger[1].command[11] == 0);
++    std::uint32_t seqAfterBaseline = baselineOut.sequence;
++    param[8 + 56 + 4] = 0xde;
++    param[8 + 56 + 5] = 0xad;
++    param[8 + 56 + 6] = 0xbe;
++    param[8 + 56 + 7] = 0xef;
++    param[8 + 56 + 11] = 0x55;
++    param[8 + 56 + 55] = 0xaa;
++    param[0] = 0x2;
++    Require(scePadSetTriggerEffect(handle, param.data()) == PAD_OK);
++    PadOutputState fetched{};
++    Require(!PadFetchOutput_nid_postfix(&seqAfterBaseline, &fetched));
++    const PadOutputState afterGarbage = OutputOf(0);
++    Require(afterGarbage.sequence == baselineOut.sequence);
++    Require(std::memcmp(afterGarbage.trigger[1].command, baselineOut.trigger[1].command, 56) == 0);
+     PadInputState trigInput{};
+     trigInput.analogButtonsL2 = 0;
+     trigInput.analogButtonsR2 = 120;
+-- 
+2.56.1
+

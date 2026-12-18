@@ -336,6 +336,90 @@ def adaptive_substeps(buffer: bytearray, loop: SubstepLoop) -> str:
     return "applied"
 
 
+# PlaySquadron Go attaches a 1 m sphere PriInvisibleCollision (followed_collision_for_objects)
+# to the player ship so space debris bounces off it. ControllerShip bullets spawn inside it
+# and Bullet::CheckHit sphere-casts (r=0.4 m) from curPos to curPos+50*dt. At 60 fps, frame 1
+# starts inside the sphere (ignored) and frame 2 starts at +1.67 m (clear of 1.0+0.4 m); above
+# ~76 fps a step lands in the (1.0, 1.4) m shell and Havok reports a fraction=0 initial overlap
+# on the ship's own sphere whose outward normal points along +bulletDir, destroying every shot.
+# In Bullet::CheckHit's non-attackable hit path, skip initial-overlap hits facing along bulletDir.
+BULLET_BG_HEAD = bytes.fromhex(
+    "488b95c0fdffff 498d442410 488b8dd0fdffff c5f828b5b0fdffff c5d9efe4"
+    "c5f81000 c5f85c02 c5f81009 c5f859d1 c5fa16da c5ea58db c5e9c6d201 c5ea58d3"
+)
+BULLET_BG_SIZE = 0x103
+BULLET_BG_CALL_OFFSET = 0xe6  # `call HitDistanceToBg` inside the 0x103-byte block
+BULLET_BG_RELATIVE = (0xb3, 0xcc, 0xe7)
+BULLET_BG_DIGEST = "91e0fe0f0309be0168c2ab3230ae0871518c16b5c825030fe1ccf409d601c354"
+BULLET_BG_HELPER_PREFIX = (
+    bytes.fromhex(
+        "c5f857c0"              # vxorps xmm0, xmm0, xmm0
+        "c4c1782e442468"        # vucomiss xmm0, DWORD PTR [r12+0x68] (0.0f vs hit->fraction)
+        "7232"                  # jb .orig (fraction > 0.0f or NaN)
+        "488b85d0fdffff"        # mov rax, QWORD PTR [rbp-0x230] (&bullet->dir)
+        "c4c178104c2420"        # vmovups xmm1, XMMWORD PTR [r12+0x20] (hit->normal)
+        "c5f05908"              # vmulps xmm1, xmm1, XMMWORD PTR [rax]
+        "c5fa16d1"              # vmovshdup xmm2, xmm1
+        "c5f258d2"              # vaddss xmm2, xmm1, xmm2
+        "c5f1c6c901"            # vshufpd xmm1, xmm1, xmm1, 1
+        "c5f258ca"              # vaddss xmm1, xmm1, xmm2 (dot3(normal, dir))
+        "c5f82ec8"              # vucomiss xmm1, xmm0 (dot3 vs 0.0f)
+        "7609"                  # jbe .orig (dot3 <= 0.0f or NaN)
+        "c5fa100506000000"      # vmovss xmm0, DWORD PTR [rip+6] (-1.0f -> perpDist > -1.0f skips hit)
+        "c3"                    # ret
+    )
+)
+BULLET_BG_NEG1 = struct.pack("<f", -1.0)
+
+
+def ship_bullet_overlap(buffer: bytearray) -> str:
+    segments = elf_segments(buffer)
+    sites = []
+    for s in segments:
+        if s.kind != 1 or s.flags != 5:  # read/execute PT_LOAD
+            continue
+        for pos in s.find_all(buffer, BULLET_BG_HEAD):
+            end = pos + BULLET_BG_SIZE
+            if end > s.end or buffer[pos + BULLET_BG_CALL_OFFSET] != 0xe8:
+                continue
+            block = bytearray(buffer[pos:end])
+            for rel_off in BULLET_BG_RELATIVE:
+                block[rel_off:rel_off + 4] = bytes(4)
+            if hashlib.sha256(block).hexdigest() == BULLET_BG_DIGEST:
+                sites.append((s, pos))
+    if len(sites) != 1:
+        return "skipped"
+
+    code, pos = sites[0]
+    call_pos = pos + BULLET_BG_CALL_OFFSET
+    orig_disp, = struct.unpack_from("<i", buffer, call_pos + 1)
+    target = call_pos + 5 + orig_disp
+    helper_len = len(BULLET_BG_HELPER_PREFIX) + 5 + len(BULLET_BG_NEG1)
+    if (pos + BULLET_BG_SIZE <= target <= code.end - helper_len and
+            buffer.startswith(BULLET_BG_HELPER_PREFIX, target, code.end) and
+            buffer[target + len(BULLET_BG_HELPER_PREFIX)] == 0xe9 and
+            buffer.startswith(BULLET_BG_NEG1, target + len(BULLET_BG_HELPER_PREFIX) + 5, code.end)):
+        return "already applied"
+    if not (code.offset <= target < code.end):
+        return "skipped"
+
+    helper_pos = code.end
+    call_disp = helper_pos - (call_pos + 5)
+    jmp_end = helper_pos + len(BULLET_BG_HELPER_PREFIX) + 5
+    jmp_disp = target - jmp_end
+    if (not -(1 << 31) <= call_disp < (1 << 31) or
+            not -(1 << 31) <= jmp_disp < (1 << 31) or
+            not has_code_padding(buffer, segments, code, helper_len)):
+        return "skipped"
+
+    helper = BULLET_BG_HELPER_PREFIX + b"\xe9" + struct.pack("<i", jmp_disp) + BULLET_BG_NEG1
+    new_size = code.size + len(helper)
+    buffer[helper_pos:helper_pos + len(helper)] = helper
+    struct.pack_into("<QQ", buffer, code.header + 32, new_size, new_size)
+    struct.pack_into("<i", buffer, call_pos + 1, call_disp)
+    return "applied"
+
+
 def soft_assert(buffer: bytearray) -> int:
     """Applies the soft command-buffer assert; returns 1, or 0 when not exactly one site matches."""
     loads = elf_loads(buffer)
@@ -416,6 +500,7 @@ def main(argv: list[str]) -> int:
         ("locoRocoJumpboard", jumpboard(base)),
         ("adaptiveCloth", adaptive_substeps(base, CLOTH)),
         ("adaptiveSoftBody", adaptive_substeps(base, SOFT_BODY)),
+        ("shipBulletOverlap", ship_bullet_overlap(base)),
     ):
         log(f"==   {key}: {status}")
         physics[key] = status != "skipped"

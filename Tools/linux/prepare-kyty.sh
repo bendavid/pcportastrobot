@@ -21,7 +21,7 @@ fi
 git fetch --quiet origin
 git checkout -f "$PIN"
 git reset --hard "$PIN"
-git submodule update --init --recursive --depth 1 -j 8
+git submodule update --init --recursive --force --depth 1 -j 8
 
 if [ "$MODE" = "patched" ]; then
   shopt -s nullglob
@@ -41,6 +41,22 @@ if [ "$MODE" = "patched" ]; then
       exit 1
     fi
   done
+  sdl3_patches=("$ROOT"/Source/kyty-sdl3-linux/*.patch)
+  if [ ${#sdl3_patches[@]} -gt 0 ]; then
+    (
+      cd "$SRC/3rdparty/SDL3"
+      if [ -d .git/rebase-apply ]; then
+        git am --abort || true
+      fi
+      for patch in "${sdl3_patches[@]}"; do
+        echo "== applying SDL3/$(basename "$patch")"
+        if ! git -c user.name=local -c user.email=local@localhost am --3way --keep-cr "$patch"; then
+          echo "SDL3 patch failed; inspect $SRC/3rdparty/SDL3 and run 'git am --abort' before retrying" >&2
+          exit 1
+        fi
+      done
+    )
+  fi
   echo "== Kyty patched tree: $(git rev-parse HEAD^{tree})"
 elif [ "$MODE" != "stock" ]; then
   echo "unknown mode: $MODE (expected stock or patched)" >&2

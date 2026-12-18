@@ -1,0 +1,260 @@
+From e3b62084a807918602ff4b8060267605d554866e Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Fri, 18 Dec 2026 23:16:22 +0100
+Subject: [PATCH] Pad: remove synthetic vibration hysteresis and canonicalize
+ trigger commands
+
+Keep raw DualSense HID trigger-effect readback (ABI 1.6), remove the
+synthetic Mode 3/6 vibration kickback hysteresis (restoring upstream
+fallback semantics when hardware readback is unavailable), and
+canonicalize ScePadTriggerEffectCommand reserve[4] + unused union bytes
+before 56-byte deduplication in kytyGpuBridge::ApplyPadOutput.
+---
+ src/hybrid/kytyGpuBridge.cpp      | 34 +++++++++++++++---
+ src/libs/controller.cpp           | 58 +++++++------------------------
+ tests/ControllerSettingsTests.cpp | 41 +++++++++-------------
+ 3 files changed, 58 insertions(+), 75 deletions(-)
+
+diff --git a/src/hybrid/kytyGpuBridge.cpp b/src/hybrid/kytyGpuBridge.cpp
+index 9e277f6b..0d255a28 100644
+--- a/src/hybrid/kytyGpuBridge.cpp
++++ b/src/hybrid/kytyGpuBridge.cpp
+@@ -245,6 +245,28 @@ void Pump() {
+ std::thread       g_relay;
+ std::atomic<bool> g_relay_stop {false};
+ 
++// Zero reserve[4] (bytes 4..7) and unused union payload bytes in ScePadTriggerEffectCommand so
++// uninitialized stack bytes from games never defeat 56-byte deduplication.
++void CanonicalizeTriggerCommand(uint8_t cmd[56]) {
++	uint32_t mode = 0;
++	std::memcpy(&mode, cmd, sizeof(mode));
++	std::memset(cmd + 4, 0, 4);
++	size_t payload = 0;
++	switch (mode) {
++		case 0: payload = 0; break;
++		case 1: payload = 2; break;
++		case 2: payload = 3; break;
++		case 3: payload = 3; break;
++		case 4: payload = 10; break;
++		case 5: payload = 4; break;
++		case 6: payload = 11; break;
++		default: payload = 48; break;
++	}
++	if (payload < 48) {
++		std::memset(cmd + 8 + payload, 0, 48 - payload);
++	}
++}
++
+ // ABI 1.4: the game's pad requests reach the host's pad library; Kyty owns the controller, so the
+ // relay applies them through Kyty's own pad functions, which scale them by the controller settings
+ // and convert trigger effects for a DualSense. Only what changed is sent again.
+@@ -277,11 +299,13 @@ bool ApplyPadOutput(int handle, uint32_t& seen, KytyGpuPadOutput& applied) {
+ 	// scePadSetTriggerEffect's parameter: trigger mask, 7 bytes of padding, two 56-byte commands.
+ 	alignas(8) uint8_t param[120] {};
+ 	for (int trigger = 0; trigger < 2; ++trigger) {
+-		if (out.trigger_set[trigger] != 0 &&
+-		    (applied.trigger_set[trigger] == 0 ||
+-		     std::memcmp(out.trigger_command[trigger], applied.trigger_command[trigger], 56) != 0)) {
+-			param[0] |= static_cast<uint8_t>(1u << trigger);
+-			std::memcpy(param + 8 + 56 * trigger, out.trigger_command[trigger], 56);
++		if (out.trigger_set[trigger] != 0) {
++			CanonicalizeTriggerCommand(out.trigger_command[trigger]);
++			if (applied.trigger_set[trigger] == 0 ||
++			    std::memcmp(out.trigger_command[trigger], applied.trigger_command[trigger], 56) != 0) {
++				param[0] |= static_cast<uint8_t>(1u << trigger);
++				std::memcpy(param + 8 + 56 * trigger, out.trigger_command[trigger], 56);
++			}
+ 		}
+ 	}
+ 	const bool trigger_updated = param[0] != 0;
+diff --git a/src/libs/controller.cpp b/src/libs/controller.cpp
+index 0750310c..93a07474 100644
+--- a/src/libs/controller.cpp
++++ b/src/libs/controller.cpp
+@@ -486,7 +486,6 @@ private:
+ 	PadTriggerEffectParam  m_trigger_effect {};
+ 	// Every effect the game set, for scePadGetTriggerEffectState (m_trigger_effect only keeps sent ones).
+ 	PadTriggerEffectParam  m_state_effect {};
+-	std::array<bool, 2>    m_vibration_firing {};
+ 	std::array<bool, 2>    m_hw_effect_sent {};
+ 	DualSenseTriggerReader m_hw_triggers;
+ 	// Setting changes share the output lock; audio only needs an atomic scale snapshot.
+@@ -835,27 +834,13 @@ int32_t MapDualSenseTriggerHardwareState(uint8_t hw_effect, uint8_t hw_status,
+ // such as Astro Bot wait for the weapon or feedback state before acting on L2/R2; the state
+ // stayed 0 before, so those actions never happened.
+ // Travel below which a trigger counts as released (analog rest noise).
+-constexpr int TRIGGER_PRESSED_MIN    = 8;
+-// DualSense 0x26 vibration engages across the active trigger stroke (~71% at zone 9) and its
+-// 10-12 Hz actuator kicks the lever backward while vibrating; keep VIBRATION_IS_FIRING latched
+-// across that kickback until the trigger releases past the hysteresis band.
+-constexpr int TRIGGER_VIB_ZONE_STEP  = 20;
+-constexpr int TRIGGER_VIB_HYSTERESIS = 40;
++constexpr int TRIGGER_PRESSED_MIN = 8;
+ 
+-static int TriggerVibThreshold(int zone, bool was_firing) {
+-	const int engage = zone <= 0 ? TRIGGER_PRESSED_MIN : std::min(zone, 9) * TRIGGER_VIB_ZONE_STEP;
+-	return was_firing ? std::max(TRIGGER_PRESSED_MIN, engage - TRIGGER_VIB_HYSTERESIS) : engage;
+-}
+-
+-int32_t TriggerEffectState(const PadTriggerEffectCommand& command, int value, bool& was_firing) {
+-	const int  clamped = std::clamp(value, 0, 255);
+-	const int  pos     = clamped * 10 / 256;
++int32_t TriggerEffectState(const PadTriggerEffectCommand& command, int value) {
++	const int pos = std::clamp(value, 0, 255) * 10 / 256;
+ 	// A feedback trigger pushes, and a vibration trigger fires, only while it is pressed: an effect from
+ 	// position 0 on an untouched trigger is "no force" (Astro's Playroom waits for the change).
+ 	const bool pressed = value >= TRIGGER_PRESSED_MIN;
+-	if (command.mode != 3 && command.mode != 6) {
+-		was_firing = false;
+-	}
+ 	switch (command.mode) {
+ 		case 1: // feedback: resistance from position data[0], strength data[1]
+ 			return pressed && command.data[1] != 0 && pos >= command.data[0] ? TRIGGER_STATE_FEEDBACK_IS_PUSHING
+@@ -867,32 +852,19 @@ int32_t TriggerEffectState(const PadTriggerEffectCommand& command, int value, bo
+ 			return pos >= command.data[0] ? TRIGGER_STATE_WEAPON_ALMOST_PRESSED
+ 			                              : TRIGGER_STATE_WEAPON_NOT_PRESSED;
+ 		case 3: // vibration from position data[0], amplitude data[1], frequency data[2]
+-			if (command.data[1] == 0 || command.data[2] == 0) {
+-				was_firing = false;
+-				return TRIGGER_STATE_VIBRATION_NOT_FIRING;
+-			}
+-			was_firing = clamped >= TriggerVibThreshold(command.data[0], was_firing);
+-			return was_firing ? TRIGGER_STATE_VIBRATION_IS_FIRING : TRIGGER_STATE_VIBRATION_NOT_FIRING;
++			return pressed && command.data[1] != 0 && command.data[2] != 0 && pos >= command.data[0]
++			           ? TRIGGER_STATE_VIBRATION_IS_FIRING
++			           : TRIGGER_STATE_VIBRATION_NOT_FIRING;
+ 		case 4: // multiple-position feedback: strength per position
+ 			return pressed && command.data[pos] != 0 ? TRIGGER_STATE_FEEDBACK_IS_PUSHING
+ 			                              : TRIGGER_STATE_FEEDBACK_NO_FORCE;
+ 		case 5: // slope feedback from position data[0]
+ 			return pressed && pos >= command.data[0] ? TRIGGER_STATE_FEEDBACK_IS_PUSHING
+ 			                              : TRIGGER_STATE_FEEDBACK_NO_FORCE;
+-		case 6: { // multiple-position vibration: frequency data[0], amplitude per position
+-			if (!pressed || command.data[0] == 0) {
+-				was_firing = false;
+-				return TRIGGER_STATE_VIBRATION_NOT_FIRING;
+-			}
+-			const int vpos   = std::min(9, clamped / TRIGGER_VIB_ZONE_STEP);
+-			bool      active = command.data[1 + vpos] != 0;
+-			if (!active && was_firing) {
+-				const int hpos = std::min(9, (clamped + TRIGGER_VIB_HYSTERESIS) / TRIGGER_VIB_ZONE_STEP);
+-				active         = command.data[1 + hpos] != 0;
+-			}
+-			was_firing = active;
+-			return active ? TRIGGER_STATE_VIBRATION_IS_FIRING : TRIGGER_STATE_VIBRATION_NOT_FIRING;
+-		}
++		case 6: // multiple-position vibration: frequency data[0], amplitude per position
++			return pressed && command.data[0] != 0 && command.data[1 + pos] != 0
++			           ? TRIGGER_STATE_VIBRATION_IS_FIRING
++			           : TRIGGER_STATE_VIBRATION_NOT_FIRING;
+ 		default: return 0;
+ 	}
+ }
+@@ -1027,7 +999,6 @@ void GameController::SetDevices(int active_id) {
+ 	m_vibration_until    = 0;
+ 	m_trigger_effect     = {};
+ 	m_state_effect       = {};
+-	m_vibration_firing   = {};
+ 	m_hw_effect_sent     = {};
+ }
+ 
+@@ -1617,16 +1588,13 @@ void GameController::GetTriggerEffectState(int32_t* state) {
+ 			                              ? MapDualSenseTriggerHardwareState(hw.effect[i], hw.status[i], mode)
+ 			                              : -1;
+ 			if (hw_state >= 0) {
+-				state[i]              = hw_state;
+-				m_vibration_firing[i] = (mode == 3 || mode == 6) && hw_state == TRIGGER_STATE_VIBRATION_IS_FIRING;
++				state[i] = hw_state;
+ 			} else {
+ 				state[i] = TriggerEffectState(m_state_effect.command[i],
+-				                              TriggerTravel(m_state, static_cast<Controller::Axis>(axes[i])),
+-				                              m_vibration_firing[i]);
++				                              TriggerTravel(m_state, static_cast<Controller::Axis>(axes[i])));
+ 			}
+ 		} else {
+-			m_vibration_firing[i] = false;
+-			state[i]              = 0;
++			state[i] = 0;
+ 		}
+ 	}
+ 	// The first changes, for reports from games whose trigger actions still do not react.
+diff --git a/tests/ControllerSettingsTests.cpp b/tests/ControllerSettingsTests.cpp
+index 9b6f3f24..5ffc793e 100644
+--- a/tests/ControllerSettingsTests.cpp
++++ b/tests/ControllerSettingsTests.cpp
+@@ -639,9 +639,8 @@ void TestTriggerEffectState() {
+ 	GetTriggerEffectState(state);
+ 	Check(state[0] == 7, "muting trigger effects changed the reported state");
+ 
+-	// Zone-9 vibration (PlaySquadron Go!): engages past ~71% (180), stays firing across 12 Hz
+-	// actuator kickback (down to 140) even when the game re-submits the effect every frame, and
+-	// drops cleanly on release.
++	// Zone-9 vibration (mode 3) and multi-position vibration (mode 6) synthetic fallback:
++	// fires when travel reaches zone 9 (pos = travel * 10 / 256 >= 9 -> travel >= 231).
+ 	param.trigger_mask       = 1;
+ 	param.command[0]         = {};
+ 	param.command[0].mode    = 3;
+@@ -651,38 +650,30 @@ void TestTriggerEffectState() {
+ 	Check(PadSetTriggerEffect(1, &param) == 0, "zone-9 vibration request failed");
+ 	states_at(0, 0);
+ 	Check(state[0] == 6, "released zone-9 vibration reported firing");
+-	states_at(179, 0);
+-	Check(state[0] == 6, "zone-9 vibration fired before engage threshold");
+-	states_at(180, 0);
+-	Check(state[0] == 7, "zone-9 vibration did not fire at engage threshold");
+-	Check(PadSetTriggerEffect(1, &param) == 0, "per-frame zone-9 vibration refresh failed");
+-	states_at(140, 0);
+-	Check(state[0] == 7, "zone-9 vibration dropped during kickback inside hysteresis band");
+-	states_at(139, 0);
+-	Check(state[0] == 6, "zone-9 vibration stayed latched past release threshold");
+-	states_at(160, 0);
+-	Check(state[0] == 6, "zone-9 vibration re-engaged before threshold after release");
+-
+-	// Multi-position vibration (mode 6): zone-9 kickback hysteresis + mid-zone band release.
++	states_at(230, 0);
++	Check(state[0] == 6, "zone-9 vibration fired before zone 9");
++	states_at(231, 0);
++	Check(state[0] == 7, "zone-9 vibration did not fire in zone 9");
++	states_at(230, 0);
++	Check(state[0] == 6, "zone-9 vibration stayed firing below zone 9");
++
+ 	param.trigger_mask       = 2;
+ 	param.command[1]         = {};
+ 	param.command[1].mode    = 6;
+ 	param.command[1].data[0] = 12;
+ 	param.command[1].data[10] = 6; // zone 9 active
+ 	Check(PadSetTriggerEffect(1, &param) == 0, "mode-6 zone-9 request failed");
+-	states_at(0, 179);
+-	Check(state[1] == 6, "mode-6 zone-9 fired before engage threshold");
+-	states_at(0, 180);
+-	Check(state[1] == 7, "mode-6 zone-9 did not fire at engage threshold");
+-	states_at(0, 140);
+-	Check(state[1] == 7, "mode-6 zone-9 dropped inside hysteresis band");
+-	states_at(0, 139);
+-	Check(state[1] == 6, "mode-6 zone-9 stayed latched past release threshold");
++	states_at(0, 230);
++	Check(state[1] == 6, "mode-6 zone-9 fired before zone 9");
++	states_at(0, 231);
++	Check(state[1] == 7, "mode-6 zone-9 did not fire in zone 9");
+ 	param.command[1]         = {};
+ 	param.command[1].mode    = 6;
+ 	param.command[1].data[0] = 12;
+ 	param.command[1].data[4] = 5; // zone 3 only
+ 	Check(PadSetTriggerEffect(1, &param) == 0, "mode-6 mid-zone request failed");
++	states_at(0, 80); // pos 3
++	Check(state[1] == 7, "mode-6 mid-zone did not fire in active zone");
+ 	states_at(0, 255);
+ 	Check(state[1] == 6, "mode-6 mid-zone stayed firing at full travel outside active zone");
+ }
+@@ -783,7 +774,7 @@ void TestDualSenseHidTriggerReadback() {
+ 	hw.effect[1] = 3;
+ 	hw.status[1] = 1;
+ 	g_players[0]->SetHardwareTriggerReportForTest(&hw, now);
+-	SetAxis(1, Axis::TriggerRight, 200);
++	SetAxis(1, Axis::TriggerRight, 235);
+ 	CycleSetting(Setting::TriggerEffectIntensity); // 1.0 -> 0.0 (muted)
+ 	GetHardwareTriggerEffectState(hw_state);
+ 	GetTriggerEffectState(state);
+-- 
+2.56.1
+

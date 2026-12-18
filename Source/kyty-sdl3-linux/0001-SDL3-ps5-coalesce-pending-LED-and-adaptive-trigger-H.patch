@@ -1,0 +1,74 @@
+From c756b6ad0fc1ac458814deb27de4e6539bb8bbdc Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Fri, 18 Dec 2026 23:16:22 +0100
+Subject: [PATCH] SDL3/ps5: coalesce pending LED and adaptive-trigger HID
+ output reports
+
+When a pending DualSense HID output report only touches lightbar RGB
+(ucEnableBits2 = 0x04) and/or adaptive triggers (ucEnableBits1 = 0x04 |
+0x08) with ucEnableBits3 = 0, merge a new LED/trigger report into it
+(recomputing the Bluetooth CRC when needed) instead of queueing a
+separate HID report behind it.
+---
+ src/joystick/hidapi/SDL_hidapi_ps5.c | 40 +++++++++++++++++++++++++++-
+ 1 file changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/src/joystick/hidapi/SDL_hidapi_ps5.c b/src/joystick/hidapi/SDL_hidapi_ps5.c
+index bc5d4d5..311b362 100644
+--- a/src/joystick/hidapi/SDL_hidapi_ps5.c
++++ b/src/joystick/hidapi/SDL_hidapi_ps5.c
+@@ -1131,12 +1131,50 @@ static bool HIDAPI_DriverPS5_InternalSendJoystickEffect(SDL_DriverPS5_Context *c
+         DS5EffectsState_t *pending_effects = (DS5EffectsState_t *)&pending_data[offset];
+         if (report_size == *pending_size &&
+             effects->ucEnableBits1 == pending_effects->ucEnableBits1 &&
+-            effects->ucEnableBits2 == pending_effects->ucEnableBits2) {
++            effects->ucEnableBits2 == pending_effects->ucEnableBits2 &&
++            effects->ucEnableBits3 == pending_effects->ucEnableBits3) {
+             // We're simply updating the data for this request
+             SDL_memcpy(pending_data, data, report_size);
+             SDL_HIDAPI_UnlockRumble();
+             return true;
+         }
++        // Coalesce disjoint/overlapping LED (ucEnableBits2 = 0x04) and adaptive-trigger
++        // (ucEnableBits1 = 0x04 | 0x08) reports so a pending LED update cannot delay or
++        // serialize behind a trigger-effect report (or vice versa) on the HID output thread.
++        if (report_size == *pending_size &&
++            (effects->ucEnableBits1 & ~0x0Cu) == 0 &&
++            (effects->ucEnableBits2 & ~0x04u) == 0 &&
++            effects->ucEnableBits3 == 0 &&
++            (pending_effects->ucEnableBits1 & ~0x0Cu) == 0 &&
++            (pending_effects->ucEnableBits2 & ~0x04u) == 0 &&
++            pending_effects->ucEnableBits3 == 0) {
++            if (effects->ucEnableBits1 & 0x04) {
++                SDL_memcpy(pending_effects->rgucRightTriggerEffect,
++                           effects->rgucRightTriggerEffect,
++                           sizeof(pending_effects->rgucRightTriggerEffect));
++            }
++            if (effects->ucEnableBits1 & 0x08) {
++                SDL_memcpy(pending_effects->rgucLeftTriggerEffect,
++                           effects->rgucLeftTriggerEffect,
++                           sizeof(pending_effects->rgucLeftTriggerEffect));
++            }
++            if (effects->ucEnableBits2 & 0x04) {
++                pending_effects->ucLedRed = effects->ucLedRed;
++                pending_effects->ucLedGreen = effects->ucLedGreen;
++                pending_effects->ucLedBlue = effects->ucLedBlue;
++            }
++            pending_effects->ucEnableBits1 |= effects->ucEnableBits1;
++            pending_effects->ucEnableBits2 |= effects->ucEnableBits2;
++            if (ctx->device->is_bluetooth) {
++                Uint8 ubHdr = 0xA2;
++                Uint32 unCRC;
++                unCRC = SDL_crc32(0, &ubHdr, 1);
++                unCRC = SDL_crc32(unCRC, pending_data, (size_t)(report_size - sizeof(unCRC)));
++                SDL_memcpy(&pending_data[report_size - sizeof(unCRC)], &unCRC, sizeof(unCRC));
++            }
++            SDL_HIDAPI_UnlockRumble();
++            return true;
++        }
+     }
+ 
+     if (SDL_HIDAPI_SendRumbleAndUnlock(ctx->device, data, report_size) != report_size) {
+-- 
+2.56.1
+
